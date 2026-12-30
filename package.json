@@ -1,0 +1,14 @@
+{
+  "name": "st-webdav-sync",
+  "version": "0.1.0",
+  "description": "Zero-dependency WebDAV chat & World Info synchronizer for SillyTavern and TauriTavern",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "install:server-plugin": "node server-plugin/install.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
