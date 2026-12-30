@@ -5,8 +5,8 @@
   "optional": [],
   "js": "index.js",
   "css": "style.css",
-  "author": "stsync",
+  "author": "jawwe",
   "version": "0.1.0",
-  "homePage": "",
+  "homePage": "https://github.com/jawwe/st-webdav-sync",
   "auto_update": true
 }
