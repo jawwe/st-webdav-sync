@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS = {
     proxyMode: 'auto', // 'auto' | 'st-proxy' | 'direct' | 'custom-proxy'
     proxyUrl: '',
     deviceId: '',
+    includeCharacters: false,
     includeChats: true,
     includeGroups: true,
     includeWorlds: true,
@@ -246,6 +247,10 @@ export async function mountPanel(env) {
             <input id="stws_inc_worlds" type="checkbox" ${settings.includeWorlds ? 'checked' : ''} />
             <span>世界书</span>
           </label>
+          <label class="checkbox_label stws-check" title="角色卡 PNG 体积较大且不再二次压缩，会消耗更多 WebDAV 上传额度，默认关闭">
+            <input id="stws_inc_chars" type="checkbox" ${settings.includeCharacters ? 'checked' : ''} />
+            <span>角色卡 PNG（默认关闭）</span>
+          </label>
         </div>
 
         <div class="stws-grid-2">
@@ -353,6 +358,7 @@ export async function mountPanel(env) {
         settings.proxyMode = $val('#stws_proxy_mode').value;
         settings.proxyUrl = $val('#stws_proxy_url').value.trim();
         settings.deviceId = $val('#stws_device_id').value.trim() || makeDefaultDeviceId(env.isTauriTavern);
+        settings.includeCharacters = /** @type {HTMLInputElement} */ ($('#stws_inc_chars')).checked;
         settings.includeChats = /** @type {HTMLInputElement} */ ($('#stws_inc_chats')).checked;
         settings.includeGroups = /** @type {HTMLInputElement} */ ($('#stws_inc_groups')).checked;
         settings.includeWorlds = /** @type {HTMLInputElement} */ ($('#stws_inc_worlds')).checked;
@@ -432,6 +438,7 @@ export async function mountPanel(env) {
                 stateStore,
                 options: {
                     deviceId: settings.deviceId,
+                    includeCharacters: settings.includeCharacters,
                     includeChats: settings.includeChats,
                     includeGroups: settings.includeGroups,
                     includeWorlds: settings.includeWorlds,
@@ -483,7 +490,7 @@ export async function mountPanel(env) {
     const inputSelectors = [
         '#stws_base_url', '#stws_username', '#stws_password', '#stws_pwd_local',
         '#stws_proxy_mode', '#stws_proxy_url', '#stws_device_id',
-        '#stws_inc_chats', '#stws_inc_groups', '#stws_inc_worlds',
+        '#stws_inc_chars', '#stws_inc_chats', '#stws_inc_groups', '#stws_inc_worlds',
         '#stws_conflict', '#stws_interval_ms', '#stws_safe_delete',
         '#stws_auto_pull', '#stws_fe_interval',
     ];
@@ -589,6 +596,7 @@ export async function mountPanel(env) {
                 username: settings.username,
                 password: getEffectivePassword(settings),
                 deviceId: settings.deviceId,
+                includeCharacters: settings.includeCharacters,
                 includeChats: settings.includeChats,
                 includeGroups: settings.includeGroups,
                 includeWorlds: settings.includeWorlds,

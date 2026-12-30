@@ -15,9 +15,12 @@ import {
     ENTITY_TYPES,
     LOCK_FILE,
     MANIFEST_FILE,
+    avatarToCharacterDir,
     countJsonlMessages,
     createEmptyManifest,
+    isBinaryEntityType,
     makeBlobPath,
+    makeConflictFileName,
     makeConflictName,
     makeLogicalKey,
 } from './protocol.js';
@@ -69,7 +72,7 @@ export class SyncLockError extends Error {
  * @property {import('./protocol.js').ManifestEntry | null} remoteEntry
  * @property {BaselineRecord | null} baseRecord
  * @property {string | null} localHash
- * @property {string | null} localContent
+ * @property {string | Uint8Array | null} localContent
  */
 
 /**
@@ -78,6 +81,7 @@ export class SyncLockError extends Error {
  */
 function safeLabel(obj) {
     if (!obj) return '';
+    if (obj.avatar && !obj.chatName) return `角色卡 ${obj.name || obj.characterDir || obj.avatar}`;
     if (obj.characterDir && obj.chatName) return `${obj.characterDir} / ${obj.chatName}`;
     if (obj.chatId) return `群聊 ${obj.chatId}`;
     if (obj.groupId) return `群组 ${obj.name || obj.groupId}`;
@@ -94,6 +98,15 @@ function safeLabel(obj) {
  */
 function buildConflictMeta(type, meta, date = new Date()) {
     switch (type) {
+        case ENTITY_TYPES.CHARACTER: {
+            const avatar = makeConflictFileName(meta.avatar, date);
+            return {
+                ...meta,
+                avatar,
+                characterDir: avatarToCharacterDir(avatar),
+                name: makeConflictName(meta.name || meta.characterDir || avatarToCharacterDir(meta.avatar), date),
+            };
+        }
         case ENTITY_TYPES.CHAT:
             return { ...meta, chatName: makeConflictName(meta.chatName, date) };
         case ENTITY_TYPES.GROUP_CHAT:
@@ -112,9 +125,9 @@ export class SyncEngine {
      * @param {{
      *   webdav: import('./webdav.js').WebDavClient,
      *   localAdapter: {
-     *     listItems: (opts?: { includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
-     *     readItem: (item: LocalItemDescriptor) => Promise<string>,
-     *     writeItem: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }, content: string) => Promise<LocalItemDescriptor | void>,
+     *     listItems: (opts?: { includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
+     *     readItem: (item: LocalItemDescriptor) => Promise<string | Uint8Array>,
+     *     writeItem: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }, content: string | Uint8Array) => Promise<LocalItemDescriptor | void>,
      *     deleteItem?: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }) => Promise<void>,
      *     listAvailableCharacters?: () => Promise<Set<string> | string[]>,
      *   },
@@ -126,6 +139,7 @@ export class SyncEngine {
      *   },
      *   options?: {
      *     deviceId?: string,
+     *     includeCharacters?: boolean,
      *     includeChats?: boolean,
      *     includeGroups?: boolean,
      *     includeWorlds?: boolean,
@@ -143,6 +157,7 @@ export class SyncEngine {
         this.stateStore = stateStore;
         this.options = {
             deviceId: options.deviceId || 'device-unknown',
+            includeCharacters: options.includeCharacters ?? false,
             includeChats: options.includeChats ?? true,
             includeGroups: options.includeGroups ?? true,
             includeWorlds: options.includeWorlds ?? true,
@@ -160,6 +175,7 @@ export class SyncEngine {
      * @returns {boolean}
      */
     _isTypeEnabled(type) {
+        if (type === ENTITY_TYPES.CHARACTER) return this.options.includeCharacters;
         if (type === ENTITY_TYPES.CHAT) return this.options.includeChats;
         if (type === ENTITY_TYPES.GROUP || type === ENTITY_TYPES.GROUP_CHAT) return this.options.includeGroups;
         if (type === ENTITY_TYPES.WORLD) return this.options.includeWorlds;
@@ -253,6 +269,7 @@ export class SyncEngine {
         const manifest = opts.manifest || await this._fetchManifest();
         const baselines = await this.stateStore.getAll();
         const localItems = await this.localAdapter.listItems({
+            includeCharacters: this.options.includeCharacters,
             includeChats: this.options.includeChats,
             includeGroups: this.options.includeGroups,
             includeWorlds: this.options.includeWorlds,
@@ -263,6 +280,21 @@ export class SyncEngine {
         if (this.options.includeChats && typeof this.localAdapter.listAvailableCharacters === 'function') {
             const list = await this.localAdapter.listAvailableCharacters();
             availableChars = list instanceof Set ? list : new Set(list);
+        }
+
+        // Single-pass unlock: if character card sync is enabled, characters being pulled
+        // in this same run satisfy solo chat dependencies immediately.
+        if (this.options.includeCharacters && availableChars) {
+            for (const item of localItems) {
+                if (item.type === ENTITY_TYPES.CHARACTER && item.meta?.characterDir) {
+                    availableChars.add(item.meta.characterDir);
+                }
+            }
+            for (const entry of Object.values(manifest.entries)) {
+                if (entry.type === ENTITY_TYPES.CHARACTER && !entry.deleted && entry.meta?.characterDir) {
+                    availableChars.add(entry.meta.characterDir);
+                }
+            }
         }
 
         /** @type {Map<string, LocalItemDescriptor>} */
@@ -303,7 +335,7 @@ export class SyncEngine {
 
             /** @type {string | null} */
             let localHash = null;
-            /** @type {string | null} */
+            /** @type {string | Uint8Array | null} */
             let localContent = null;
 
             if (localItem) {
@@ -507,9 +539,15 @@ export class SyncEngine {
                 return true;
             });
 
-            // Sort groups before group_chats so group definitions exist locally first.
+            // Sort characters first, then worlds, groups, group_chats, and solo chats.
             workQueue.sort((a, b) => {
-                const rank = (t) => (t === ENTITY_TYPES.WORLD ? 0 : t === ENTITY_TYPES.GROUP ? 1 : t === ENTITY_TYPES.GROUP_CHAT ? 2 : 3);
+                const rank = (t) => (
+                    t === ENTITY_TYPES.CHARACTER ? -1
+                        : t === ENTITY_TYPES.WORLD ? 0
+                            : t === ENTITY_TYPES.GROUP ? 1
+                                : t === ENTITY_TYPES.GROUP_CHAT ? 2
+                                    : 3
+                );
                 return rank(a.type) - rank(b.type);
             });
 
@@ -537,12 +575,14 @@ export class SyncEngine {
                 const keyHash = await sha256Hex(key);
                 const existingEntry = manifest.entries[key];
                 const blobPath = existingEntry?.blobPath || makeBlobPath(actionItem.type, meta, keyHash);
-                const rawBytes = toUint8Array(content).byteLength;
-                const gz = await gzipText(content);
-                await this.webdav.putBytes(blobPath, gz);
+                const isBinary = isBinaryEntityType(actionItem.type);
+                const rawPayload = isBinary ? toUint8Array(/** @type {any} */ (content)) : null;
+                const rawBytes = isBinary ? rawPayload.byteLength : toUint8Array(/** @type {string} */ (content)).byteLength;
+                const uploadBytes = isBinary ? rawPayload : await gzipText(/** @type {string} */ (content));
+                await this.webdav.putBytes(blobPath, uploadBytes);
 
                 const msgCount = (actionItem.type === ENTITY_TYPES.CHAT || actionItem.type === ENTITY_TYPES.GROUP_CHAT)
-                    ? countJsonlMessages(content)
+                    ? countJsonlMessages(/** @type {string} */ (content))
                     : 0;
                 const nowIso = new Date().toISOString();
                 const mtime = actionItem.localItem?.mtime || Date.now();
@@ -554,7 +594,7 @@ export class SyncEngine {
                     blobPath,
                     sha256: hashHex,
                     rawSize: rawBytes,
-                    gzSize: gz.byteLength,
+                    gzSize: uploadBytes.byteLength,
                     mtime,
                     msgCount,
                     updatedAt: nowIso,
@@ -564,7 +604,7 @@ export class SyncEngine {
                 manifestDirty = true;
                 report.uploadedCount++;
                 report.uploadedRawBytes += rawBytes;
-                report.uploadedGzBytes += gz.byteLength;
+                report.uploadedGzBytes += uploadBytes.byteLength;
 
                 pendingBaselines[key] = {
                     key,
@@ -579,16 +619,22 @@ export class SyncEngine {
                 };
             };
 
-            const downloadRemoteText = async (remoteEntry) => {
-                const gz = await this.webdav.getBytes(remoteEntry.blobPath);
-                if (!gz) {
+            const downloadRemoteContent = async (remoteEntry) => {
+                const raw = await this.webdav.getBytes(remoteEntry.blobPath);
+                if (!raw) {
                     throw new Error(`Remote blob missing: ${remoteEntry.blobPath}`);
                 }
-                const text = await gunzipText(gz);
+                if (isBinaryEntityType(remoteEntry.type)) {
+                    report.downloadedCount++;
+                    report.downloadedRawBytes += raw.byteLength;
+                    report.downloadedGzBytes += raw.byteLength;
+                    return raw;
+                }
+                const text = await gunzipText(raw);
                 const rawBytes = toUint8Array(text).byteLength;
                 report.downloadedCount++;
                 report.downloadedRawBytes += rawBytes;
-                report.downloadedGzBytes += gz.byteLength;
+                report.downloadedGzBytes += raw.byteLength;
                 return text;
             };
 
@@ -613,12 +659,12 @@ export class SyncEngine {
                         opsSinceCheckpoint++;
                     } else if (item.action === 'pull') {
                         const remoteEntry = /** @type {import('./protocol.js').ManifestEntry} */ (item.remoteEntry);
-                        const text = await downloadRemoteText(remoteEntry);
+                        const content = await downloadRemoteContent(remoteEntry);
                         const written = await this.localAdapter.writeItem({
                             key: item.key,
                             type: item.type,
                             meta: remoteEntry.meta,
-                        }, text);
+                        }, content);
                         report.updatedLocalKeys.push(item.key);
                         pendingBaselines[item.key] = {
                             key: item.key,
@@ -634,24 +680,24 @@ export class SyncEngine {
                         opsSinceCheckpoint++;
                     } else if (item.action === 'conflict') {
                         report.conflictCount++;
-                        const localText = item.localContent !== null
+                        const localContent = item.localContent !== null
                             ? item.localContent
                             : await this.localAdapter.readItem(/** @type {LocalItemDescriptor} */ (item.localItem));
-                        const localHash = item.localHash || await sha256Hex(localText);
+                        const localHash = item.localHash || await sha256Hex(localContent);
 
                         if (item.remoteEntry && !item.remoteEntry.deleted) {
-                            const remoteText = await downloadRemoteText(item.remoteEntry);
-                            const remoteHash = await sha256Hex(remoteText);
+                            const remoteContent = await downloadRemoteContent(item.remoteEntry);
+                            const remoteHash = await sha256Hex(remoteContent);
                             const conflictMeta = buildConflictMeta(item.type, item.meta);
                             const conflictKey = makeLogicalKey(item.type, conflictMeta);
 
                             if (this.options.conflictStrategy === 'prefer-remote') {
                                 // Backup local as conflict copy, overwrite canonical with remote.
-                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, localText);
-                                const written = await this.localAdapter.writeItem({ key: item.key, type: item.type, meta: item.remoteEntry.meta }, remoteText);
+                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, localContent);
+                                const written = await this.localAdapter.writeItem({ key: item.key, type: item.type, meta: item.remoteEntry.meta }, remoteContent);
                                 report.updatedLocalKeys.push(item.key);
                                 report.conflictCopies.push({ original: label, copy: safeLabel(conflictMeta) });
-                                await pushLocalContent(item, localText, localHash, conflictMeta);
+                                await pushLocalContent(item, localContent, localHash, conflictMeta);
                                 pendingBaselines[item.key] = {
                                     key: item.key,
                                     type: item.type,
@@ -666,16 +712,16 @@ export class SyncEngine {
                             } else {
                                 // 'keep-both' (default) or 'prefer-local':
                                 // Save remote version as a conflict copy locally (and sync it up on keep-both) so nothing is lost.
-                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, remoteText);
+                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, remoteContent);
                                 report.conflictCopies.push({ original: label, copy: safeLabel(conflictMeta) });
-                                await pushLocalContent(item, localText, localHash);
+                                await pushLocalContent(item, localContent, localHash);
                                 if (this.options.conflictStrategy === 'keep-both') {
-                                    await pushLocalContent(item, remoteText, remoteHash, conflictMeta);
+                                    await pushLocalContent(item, remoteContent, remoteHash, conflictMeta);
                                 }
                             }
                         } else {
                             // Remote was deleted while local was edited: keep local version & revive it!
-                            await pushLocalContent(item, localText, localHash);
+                            await pushLocalContent(item, localContent, localHash);
                         }
                         opsSinceCheckpoint++;
                     } else if (item.action === 'delete-remote') {

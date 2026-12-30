@@ -98,6 +98,40 @@ test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and 
     }
 });
 
+test('FsLocalAdapter skips characters by default and syncs raw PNG bytes when enabled', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stsync-char-test-'));
+    try {
+        const userA = path.join(tmpRoot, 'userA');
+        const userB = path.join(tmpRoot, 'userB');
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe, 0x80]);
+
+        await writeFileAtomic(path.join(userA, 'characters', 'Mika.png'), pngBytes);
+
+        const makeDav = createMemoryDav();
+        const storeA = new FileStateStore(path.join(tmpRoot, 'stateA.json'));
+        const storeB = new FileStateStore(path.join(tmpRoot, 'stateB.json'));
+        const adapterA = new FsLocalAdapter(userA);
+        const adapterB = new FsLocalAdapter(userB);
+
+        const defaultA = new SyncEngine({ webdav: makeDav(), localAdapter: adapterA, stateStore: storeA, options: { deviceId: 'A' } });
+        const rDefault = await defaultA.sync();
+        assert.equal(rDefault.uploadedCount, 0);
+
+        const charA = new SyncEngine({ webdav: makeDav(), localAdapter: adapterA, stateStore: storeA, options: { deviceId: 'A', includeCharacters: true } });
+        const charB = new SyncEngine({ webdav: makeDav(), localAdapter: adapterB, stateStore: storeB, options: { deviceId: 'B', includeCharacters: true } });
+
+        const rA = await charA.sync();
+        assert.equal(rA.uploadedCount, 1);
+        const rB = await charB.sync();
+        assert.equal(rB.downloadedCount, 1);
+
+        const pulled = await fs.readFile(path.join(userB, 'characters', 'Mika.png'));
+        assert.deepEqual(new Uint8Array(pulled), pngBytes);
+    } finally {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
 test('scheduler computes next daily HH:mm properly', () => {
     assert.deepEqual(parseTimeOfDay('05:30'), { hour: 5, minute: 30 });
     assert.deepEqual(parseTimeOfDay('invalid'), { hour: 5, minute: 0 });

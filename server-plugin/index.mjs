@@ -29,6 +29,7 @@ const DEFAULT_CONFIG = {
     deviceId: `st-server-${os.hostname()}`.slice(0, 40),
     userDataDir: '',
     userHandle: 'default-user',
+    includeCharacters: false,
     includeChats: true,
     includeGroups: true,
     includeWorlds: true,
@@ -121,6 +122,7 @@ async function runSync(opts = {}) {
             stateStore,
             options: {
                 deviceId: config.deviceId || `st-server-${os.hostname()}`,
+                includeCharacters: Boolean(config.includeCharacters),
                 includeChats: Boolean(config.includeChats),
                 includeGroups: Boolean(config.includeGroups),
                 includeWorlds: Boolean(config.includeWorlds),
@@ -201,6 +203,7 @@ export async function init(router) {
                 password: body.password ? String(body.password) : config.password,
                 deviceId: body.deviceId ? String(body.deviceId).trim() : config.deviceId,
                 userDataDir: body.userDataDir ? String(body.userDataDir).trim() : (capturedRoot || config.userDataDir),
+                includeCharacters: body.includeCharacters ?? config.includeCharacters,
                 includeChats: body.includeChats ?? config.includeChats,
                 includeGroups: body.includeGroups ?? config.includeGroups,
                 includeWorlds: body.includeWorlds ?? config.includeWorlds,

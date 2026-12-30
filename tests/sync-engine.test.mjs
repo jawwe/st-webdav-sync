@@ -100,13 +100,15 @@ function createMockDevice(deviceId, availableChars = ['Alice']) {
         return key;
     };
 
+    const lenOf = (content) => (content instanceof Uint8Array ? content.byteLength : String(content).length);
+
     const localAdapter = {
         async listItems() {
             return Array.from(items.entries()).map(([key, v]) => ({
                 key,
                 type: v.type,
                 meta: v.meta,
-                quickSig: `${v.version}:${v.content.length}`,
+                quickSig: `${v.version}:${lenOf(v.content)}`,
                 mtime: v.mtime,
             }));
         },
@@ -122,7 +124,7 @@ function createMockDevice(deviceId, availableChars = ['Alice']) {
                 key,
                 type: v.type,
                 meta: v.meta,
-                quickSig: `${v.version}:${v.content.length}`,
+                quickSig: `${v.version}:${lenOf(v.content)}`,
                 mtime: v.mtime,
             };
         },
@@ -326,4 +328,68 @@ test('mid-sync 503 rate limit saves checkpoint and resumes without re-uploading 
     assert.equal(resumed.rateLimited, false);
     assert.equal(resumed.uploadedCount, 3, 'Should upload ONLY the 3 remaining chats');
     assert.equal(dav.log.filter((l) => l.method === 'PUT' && l.path.startsWith('blobs/')).length, 3);
+});
+
+test('character card sync is disabled by default and syncs PNG bytes losslessly when enabled', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('A', ['艾莉丝']);
+    const devB = createMockDevice('B', []); // Brand-new device with NO character cards!
+
+    const pngA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x01, 0x02]);
+    const pngB = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc, 0x00, 0x99]);
+    const charMeta = { avatar: '艾莉丝.png', characterDir: '艾莉丝', name: '艾莉丝' };
+    const chatMeta = { characterDir: '艾莉丝', avatarUrl: '艾莉丝.png', chName: '艾莉丝', chatName: 'c1' };
+
+    const charKey = devA.setItem(ENTITY_TYPES.CHARACTER, charMeta, /** @type {any} */ (pngA));
+    const chatKey = devA.setItem(ENTITY_TYPES.CHAT, chatMeta, '{"mes":"hello alice"}\n');
+
+    // Default: includeCharacters is false -> only chat uploads
+    const defaultEngineA = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devA.localAdapter,
+        stateStore: devA.stateStore,
+        options: { deviceId: 'A' },
+    });
+    const rDefault = await defaultEngineA.sync();
+    assert.equal(rDefault.uploadedCount, 1);
+    assert.equal(Array.from(dav.files.keys()).some((p) => p.endsWith('.png')), false);
+
+    // Enable includeCharacters on both devices -> uploads raw .png and pulls card + chat in ONE pass!
+    const charEngineA = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devA.localAdapter,
+        stateStore: devA.stateStore,
+        options: { deviceId: 'A', includeCharacters: true },
+    });
+    const charEngineB = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devB.localAdapter,
+        stateStore: devB.stateStore,
+        options: { deviceId: 'B', includeCharacters: true },
+    });
+
+    const rA = await charEngineA.sync();
+    assert.equal(rA.uploadedCount, 1);
+    const pngBlobPath = Array.from(dav.files.keys()).find((p) => p.endsWith('.png'));
+    assert.ok(pngBlobPath, 'Character card should be stored as raw .png without gzip');
+    assert.deepEqual(dav.files.get(pngBlobPath), pngA);
+
+    const rB = await charEngineB.sync();
+    assert.deepEqual(rB.missingCharacters, []);
+    assert.equal(rB.downloadedCount, 2, 'Should pull BOTH character card and its solo chat in one pass');
+    assert.deepEqual(devB.items.get(charKey)?.content, pngA);
+    assert.equal(devB.items.get(chatKey)?.content, '{"mes":"hello alice"}\n');
+
+    // Conflict on character card preserves .png extension on conflict copy
+    const pngA2 = new Uint8Array([...pngA, 0x77]);
+    devA.setItem(ENTITY_TYPES.CHARACTER, charMeta, /** @type {any} */ (pngA2));
+    devB.setItem(ENTITY_TYPES.CHARACTER, charMeta, /** @type {any} */ (pngB));
+    await charEngineA.sync();
+    const rConflict = await charEngineB.sync();
+    assert.equal(rConflict.conflictCount, 1);
+    const conflictCharKey = Array.from(devB.items.keys()).find((k) => k.startsWith('character::') && k.includes('[conflict-'));
+    assert.ok(conflictCharKey, 'Expected character conflict copy');
+    assert.ok(conflictCharKey.endsWith('.png'), `Expected .png extension preserved, got ${conflictCharKey}`);
+    assert.deepEqual(devB.items.get(conflictCharKey)?.content, pngA2);
+    assert.deepEqual(devB.items.get(charKey)?.content, pngB);
 });

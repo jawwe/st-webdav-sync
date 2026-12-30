@@ -118,6 +118,12 @@ export async function refreshUiAfterSync(updatedLocalKeys) {
         }
     }
 
+    if (updatedLocalKeys.some((k) => k.startsWith('character::'))) {
+        if (typeof ctx.getCharacters === 'function') {
+            await ctx.getCharacters();
+        }
+    }
+
     if (updatedLocalKeys.some((k) => k.startsWith('world::'))) {
         if (typeof ctx.updateWorldInfoList === 'function') {
             await ctx.updateWorldInfoList();
@@ -194,19 +200,45 @@ export class StFrontendAdapter {
     }
 
     /**
-     * Enumerate local solo chats, groups, group chats, and world info books.
-     * @param {{ includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
+     * Enumerate local character cards, solo chats, groups, group chats, and world info books.
+     * @param {{ includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor[]>}
      */
     async listItems(opts = {}) {
+        const includeCharacters = opts.includeCharacters ?? false;
         const includeChats = opts.includeChats ?? true;
         const includeGroups = opts.includeGroups ?? true;
         const includeWorlds = opts.includeWorlds ?? true;
         /** @type {import('../core/sync-engine.js').LocalItemDescriptor[]} */
         const items = [];
 
+        /** @type {Array<{ avatar: string, name: string, characterDir: string }>} */
+        let chars = [];
+        if (includeCharacters || includeChats) {
+            chars = await this._loadCharacters();
+        }
+
+        if (includeCharacters) {
+            for (const ch of chars) {
+                if (!/\.png$/i.test(ch.avatar)) continue;
+                const meta = {
+                    avatar: ch.avatar,
+                    characterDir: ch.characterDir,
+                    name: ch.name,
+                };
+                items.push({
+                    key: makeLogicalKey(ENTITY_TYPES.CHARACTER, meta),
+                    type: ENTITY_TYPES.CHARACTER,
+                    meta,
+                    // `/api/characters/all` does not provide file size/mtime reliably;
+                    // read PNG bytes to hash accurately when character sync is opted in.
+                    quickSig: '',
+                    mtime: Date.now(),
+                });
+            }
+        }
+
         if (includeChats) {
-            const chars = await this._loadCharacters();
             for (const ch of chars) {
                 let chatList = [];
                 try {
@@ -327,12 +359,24 @@ export class StFrontendAdapter {
     }
 
     /**
-     * Read full canonical text for a local item from SillyTavern's persistent APIs.
+     * Read full canonical text or binary bytes for a local item from SillyTavern's persistent APIs.
      * @param {any} item
-     * @returns {Promise<string>}
+     * @returns {Promise<string | Uint8Array>}
      */
     async readItem(item) {
         switch (item.type) {
+            case ENTITY_TYPES.CHARACTER: {
+                const ctx = getStContext();
+                const headers = typeof ctx.getRequestHeaders === 'function' ? { ...ctx.getRequestHeaders() } : {};
+                delete headers['Content-Type'];
+                delete headers['content-type'];
+                const url = `/characters/${encodeURIComponent(item.meta.avatar)}`;
+                const res = await fetch(url, { method: 'GET', headers });
+                if (!res.ok) {
+                    throw new Error(`GET ${url} failed (HTTP ${res.status})`);
+                }
+                return new Uint8Array(await res.arrayBuffer());
+            }
             case ENTITY_TYPES.CHAT: {
                 const { chName, chatName, avatarUrl } = item.meta;
                 const data = await postJson('/api/chats/get', {
@@ -370,11 +414,54 @@ export class StFrontendAdapter {
     /**
      * Persist downloaded content into SillyTavern via backend HTTP APIs.
      * @param {{ key: string, type: import('../core/protocol.js').EntityType, meta: Record<string, any> }} entry
-     * @param {string} content
+     * @param {string | Uint8Array} content
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor | void>}
      */
     async writeItem(entry, content) {
         switch (entry.type) {
+            case ENTITY_TYPES.CHARACTER: {
+                const ctx = getStContext();
+                const headers = typeof ctx.getRequestHeaders === 'function' ? { ...ctx.getRequestHeaders() } : {};
+                // Let the browser generate multipart/form-data boundary automatically.
+                delete headers['Content-Type'];
+                delete headers['content-type'];
+                const bytes = content instanceof Uint8Array ? content : new Uint8Array(0);
+                const plainBytes = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+                    ? bytes
+                    : bytes.slice();
+                const formData = new FormData();
+                formData.append('avatar', new Blob([/** @type {any} */ (plainBytes)], { type: 'image/png' }), entry.meta.avatar);
+                formData.append('file_type', 'png');
+                formData.append('preserved_name', entry.meta.characterDir);
+
+                const res = await fetch('/api/characters/import', {
+                    method: 'POST',
+                    headers,
+                    body: formData,
+                });
+                if (!res.ok) {
+                    const text = await res.text().catch(() => '');
+                    throw new Error(`POST /api/characters/import failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
+                }
+                const data = await res.json().catch(() => ({}));
+                if (data?.error) {
+                    throw new Error(`Character import failed (${entry.meta.avatar}): ${data.error}`);
+                }
+
+                // Register immediately so solo chats pulled in this same run find the character.
+                this._charMap.set(entry.meta.characterDir, {
+                    avatar: entry.meta.avatar,
+                    name: entry.meta.name || entry.meta.characterDir,
+                    characterDir: entry.meta.characterDir,
+                });
+                return {
+                    key: entry.key,
+                    type: entry.type,
+                    meta: entry.meta,
+                    quickSig: '',
+                    mtime: Date.now(),
+                };
+            }
             case ENTITY_TYPES.CHAT: {
                 const charInfo = this._charMap.get(entry.meta.characterDir);
                 const avatarUrl = charInfo?.avatar || entry.meta.avatarUrl;
@@ -382,7 +469,7 @@ export class StFrontendAdapter {
                 if (!avatarUrl) {
                     throw new Error(`Character card missing locally: ${entry.meta.characterDir}`);
                 }
-                const chatArray = parseJsonl(content);
+                const chatArray = parseJsonl(/** @type {string} */ (content));
                 await postJson('/api/chats/save', {
                     ch_name: chName,
                     file_name: entry.meta.chatName,
@@ -399,7 +486,7 @@ export class StFrontendAdapter {
                 };
             }
             case ENTITY_TYPES.GROUP: {
-                const obj = JSON.parse(content);
+                const obj = JSON.parse(/** @type {string} */ (content));
                 const groupId = String(obj.id || entry.meta.groupId);
                 if (this._existingGroupIds.has(groupId)) {
                     await postJson('/api/groups/edit', obj);
@@ -416,7 +503,7 @@ export class StFrontendAdapter {
                 };
             }
             case ENTITY_TYPES.GROUP_CHAT: {
-                const chatArray = parseJsonl(content);
+                const chatArray = parseJsonl(/** @type {string} */ (content));
                 await postJson('/api/chats/group/save', {
                     id: entry.meta.chatId,
                     chat: chatArray,
@@ -430,7 +517,7 @@ export class StFrontendAdapter {
                 };
             }
             case ENTITY_TYPES.WORLD: {
-                const data = JSON.parse(content);
+                const data = JSON.parse(/** @type {string} */ (content));
                 await postJson('/api/worldinfo/edit', {
                     name: entry.meta.name,
                     data,
@@ -454,6 +541,13 @@ export class StFrontendAdapter {
      */
     async deleteItem(entry) {
         switch (entry.type) {
+            case ENTITY_TYPES.CHARACTER:
+                await postJson('/api/characters/delete', {
+                    avatar_url: entry.meta.avatar,
+                    delete_chats: false,
+                });
+                this._charMap.delete(entry.meta.characterDir);
+                break;
             case ENTITY_TYPES.CHAT: {
                 const charInfo = this._charMap.get(entry.meta.characterDir);
                 await postJson('/api/chats/delete', {

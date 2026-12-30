@@ -8,19 +8,24 @@ import path from 'node:path';
 import {
     ENTITY_TYPES,
     avatarToCharacterDir,
+    isBinaryEntityType,
     makeLogicalKey,
     stripJsonlExt,
 } from '../core/protocol.js';
 
 /**
- * Safely write a file atomically across Windows, macOS, and Linux.
+ * Safely write a UTF-8 string or binary Uint8Array atomically across Windows, macOS, and Linux.
  * @param {string} filePath
- * @param {string} content
+ * @param {string | Uint8Array} content
  */
 export async function writeFileAtomic(filePath, content) {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmpPath, content, 'utf8');
+    if (content instanceof Uint8Array) {
+        await fs.writeFile(tmpPath, content);
+    } else {
+        await fs.writeFile(tmpPath, content, 'utf8');
+    }
     await fs.rename(tmpPath, filePath);
 }
 
@@ -90,6 +95,8 @@ export class FsLocalAdapter {
      */
     _pathFor(item) {
         switch (item.type) {
+            case ENTITY_TYPES.CHARACTER:
+                return resolveSafe(this.charactersDir, item.meta.avatar);
             case ENTITY_TYPES.CHAT:
                 return resolveSafe(this.chatsDir, item.meta.characterDir, `${item.meta.chatName}.jsonl`);
             case ENTITY_TYPES.GROUP:
@@ -105,15 +112,39 @@ export class FsLocalAdapter {
 
     /**
      * Enumerate local files with fast `size|mtimeMs` signatures for zero-read incremental scans.
-     * @param {{ includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
+     * @param {{ includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor[]>}
      */
     async listItems(opts = {}) {
+        const includeCharacters = opts.includeCharacters ?? false;
         const includeChats = opts.includeChats ?? true;
         const includeGroups = opts.includeGroups ?? true;
         const includeWorlds = opts.includeWorlds ?? true;
         /** @type {import('../core/sync-engine.js').LocalItemDescriptor[]} */
         const items = [];
+
+        if (includeCharacters && (await dirExists(this.charactersDir))) {
+            const files = await fs.readdir(this.charactersDir, { withFileTypes: true });
+            for (const file of files) {
+                if (!file.isFile() || !/\.png$/i.test(file.name)) continue;
+                const fullPath = path.join(this.charactersDir, file.name);
+                const st = await fs.stat(fullPath);
+                const stem = avatarToCharacterDir(file.name);
+                const meta = {
+                    avatar: file.name,
+                    characterDir: stem,
+                    name: stem,
+                };
+                items.push({
+                    key: makeLogicalKey(ENTITY_TYPES.CHARACTER, meta),
+                    type: ENTITY_TYPES.CHARACTER,
+                    meta,
+                    quickSig: `${st.size}|${Math.floor(st.mtimeMs)}`,
+                    size: st.size,
+                    mtime: Math.floor(st.mtimeMs),
+                });
+            }
+        }
 
         if (includeChats && (await dirExists(this.chatsDir))) {
             const charDirs = await fs.readdir(this.chatsDir, { withFileTypes: true });
@@ -216,16 +247,20 @@ export class FsLocalAdapter {
 
     /**
      * @param {import('../core/sync-engine.js').LocalItemDescriptor} item
-     * @returns {Promise<string>}
+     * @returns {Promise<string | Uint8Array>}
      */
     async readItem(item) {
         const filePath = this._pathFor(item);
+        if (isBinaryEntityType(item.type)) {
+            const buf = await fs.readFile(filePath);
+            return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        }
         return fs.readFile(filePath, 'utf8');
     }
 
     /**
      * @param {{ key: string, type: import('../core/protocol.js').EntityType, meta: Record<string, any> }} entry
-     * @param {string} content
+     * @param {string | Uint8Array} content
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor>}
      */
     async writeItem(entry, content) {

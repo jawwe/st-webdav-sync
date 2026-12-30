@@ -8,6 +8,7 @@ export const LOCK_FILE = '.sync.lock';
 export const BLOBS_DIR = 'blobs';
 
 export const ENTITY_TYPES = Object.freeze({
+    CHARACTER: 'character',
     CHAT: 'chat',
     GROUP: 'group',
     GROUP_CHAT: 'group_chat',
@@ -15,8 +16,17 @@ export const ENTITY_TYPES = Object.freeze({
 });
 
 /**
- * @typedef {'chat' | 'group' | 'group_chat' | 'world'} EntityType
+ * @typedef {'character' | 'chat' | 'group' | 'group_chat' | 'world'} EntityType
  */
+
+/**
+ * Return true for binary entity types uploaded verbatim without gzip wrapping.
+ * @param {EntityType} type
+ * @returns {boolean}
+ */
+export function isBinaryEntityType(type) {
+    return type === ENTITY_TYPES.CHARACTER;
+}
 
 /**
  * @typedef {object} ManifestEntry
@@ -50,6 +60,8 @@ export const ENTITY_TYPES = Object.freeze({
  */
 export function makeLogicalKey(type, meta) {
     switch (type) {
+        case ENTITY_TYPES.CHARACTER:
+            return `character::${meta.avatar}`;
         case ENTITY_TYPES.CHAT:
             return `chat::${meta.characterDir}::${meta.chatName}`;
         case ENTITY_TYPES.GROUP:
@@ -87,6 +99,10 @@ export function safeAsciiPrefix(raw, maxLen = 20) {
 export function makeBlobPath(entityType, meta, keyHashHex) {
     const shortHash = keyHashHex.slice(0, 16);
     switch (entityType) {
+        case ENTITY_TYPES.CHARACTER: {
+            const prefix = safeAsciiPrefix(meta?.characterDir || 'char', 16);
+            return `${BLOBS_DIR}/ch_${prefix}_${shortHash}.png`;
+        }
         case ENTITY_TYPES.CHAT: {
             const prefix = safeAsciiPrefix(meta?.characterDir || 'char', 16);
             return `${BLOBS_DIR}/c_${prefix}_${shortHash}.jsonl.gz`;
@@ -179,6 +195,23 @@ export function formatConflictTimestamp(date = new Date()) {
 export function makeConflictName(originalName, date = new Date()) {
     const ts = formatConflictTimestamp(date);
     return `${originalName} [conflict-${ts}]`;
+}
+
+/**
+ * Build a conflict copy filename preserving its extension (e.g. "Alice.png" -> "Alice [conflict-...].png").
+ * @param {string} filename
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function makeConflictFileName(filename, date = new Date()) {
+    const str = String(filename || '');
+    const dot = str.lastIndexOf('.');
+    if (dot > 0) {
+        const stem = str.slice(0, dot);
+        const ext = str.slice(dot);
+        return `${makeConflictName(stem, date)}${ext}`;
+    }
+    return makeConflictName(str, date);
 }
 
 /**
