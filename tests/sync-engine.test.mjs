@@ -1,0 +1,329 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { WebDavClient } from '../core/webdav.js';
+import { SyncEngine } from '../core/sync-engine.js';
+import {
+    ENTITY_TYPES,
+    MANIFEST_FILE,
+    canonicalizeJson,
+    makeLogicalKey,
+    serializeJsonl,
+} from '../core/protocol.js';
+
+/**
+ * Create an in-memory WebDAV mock server with optional PUT rate-limit injection.
+ */
+function createMockDavServer() {
+    /** @type {Map<string, Uint8Array>} */
+    const files = new Map();
+    /** @type {Array<{ method: string, path: string }>} */
+    const log = [];
+    let failPutAfter = Infinity;
+    let putCounter = 0;
+
+    const extractRelPath = (url) => {
+        const u = new URL(String(url));
+        return decodeURIComponent(u.pathname.replace(/^\/st-sync\//, ''));
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET';
+        const relPath = extractRelPath(url);
+        log.push({ method, path: relPath });
+
+        if (method === 'MKCOL') {
+            return new Response('', { status: 201 });
+        }
+        if (method === 'GET') {
+            const data = files.get(relPath);
+            if (!data) return new Response('', { status: 404 });
+            return new Response(data, { status: 200 });
+        }
+        if (method === 'PUT') {
+            if (relPath !== '.sync.lock' && putCounter >= failPutAfter) {
+                return new Response('<s:exception>BlockedTemporarily</s:exception>', { status: 503 });
+            }
+            const body = init.body instanceof Uint8Array
+                ? new Uint8Array(init.body)
+                : new Uint8Array(await new Response(init.body).arrayBuffer());
+            files.set(relPath, body);
+            if (relPath !== '.sync.lock') putCounter++;
+            return new Response('', { status: 201 });
+        }
+        if (method === 'DELETE') {
+            files.delete(relPath);
+            return new Response('', { status: 204 });
+        }
+        return new Response('', { status: 405 });
+    };
+
+    return {
+        files,
+        log,
+        setFailPutAfter(limit) {
+            putCounter = 0;
+            failPutAfter = limit;
+        },
+        resetLog() {
+            log.length = 0;
+        },
+        createClient() {
+            return new WebDavClient({
+                baseUrl: 'https://dav.mock.local/st-sync/',
+                minIntervalMs: 0,
+                maxRetries: 0,
+                retryBaseMs: 50,
+                fetchImpl,
+            });
+        },
+    };
+}
+
+/**
+ * Create an in-memory local adapter + state store simulating a device.
+ */
+function createMockDevice(deviceId, availableChars = ['Alice']) {
+    /** @type {Map<string, { type: any, meta: any, content: string, mtime: number, version: number }>} */
+    const items = new Map();
+    /** @type {Set<string>} */
+    const chars = new Set(availableChars);
+    /** @type {Record<string, any>} */
+    let baselines = {};
+    /** @type {any[]} */
+    const logs = [];
+
+    const setItem = (type, meta, content) => {
+        const key = makeLogicalKey(type, meta);
+        const prev = items.get(key);
+        const version = (prev?.version || 0) + 1;
+        items.set(key, { type, meta, content, mtime: Date.now() + version, version });
+        return key;
+    };
+
+    const localAdapter = {
+        async listItems() {
+            return Array.from(items.entries()).map(([key, v]) => ({
+                key,
+                type: v.type,
+                meta: v.meta,
+                quickSig: `${v.version}:${v.content.length}`,
+                mtime: v.mtime,
+            }));
+        },
+        async readItem(item) {
+            const v = items.get(item.key);
+            if (!v) throw new Error(`Missing local item: ${item.key}`);
+            return v.content;
+        },
+        async writeItem(entry, content) {
+            const key = setItem(entry.type, entry.meta, content);
+            const v = items.get(key);
+            return {
+                key,
+                type: v.type,
+                meta: v.meta,
+                quickSig: `${v.version}:${v.content.length}`,
+                mtime: v.mtime,
+            };
+        },
+        async deleteItem(entry) {
+            items.delete(entry.key);
+        },
+        async listAvailableCharacters() {
+            return new Set(chars);
+        },
+    };
+
+    const stateStore = {
+        async getAll() {
+            return { ...baselines };
+        },
+        async setMany(records) {
+            baselines = { ...baselines, ...records };
+        },
+        async removeMany(keys) {
+            for (const k of keys) delete baselines[k];
+        },
+        async appendLog(entry) {
+            logs.push(entry);
+        },
+    };
+
+    return { deviceId, items, chars, localAdapter, stateStore, logs, setItem };
+}
+
+test('full initial sync, zero-change incremental sync, and single-file incremental sync', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('linux-st', ['Alice']);
+    const devB = createMockDevice('laptop-tt', ['Alice']);
+
+    const chatText = serializeJsonl([
+        { user_name: 'User', character_name: 'Alice', chat_metadata: { world_info: 'Wonderland' } },
+        ...Array.from({ length: 30 }, (_, i) => ({
+            name: i % 2 === 0 ? 'User' : 'Alice',
+            is_user: i % 2 === 0,
+            mes: `Repeated story paragraph ${i}: Alice looked at the glowing clocktower.`,
+        })),
+    ]);
+    const groupObj = { id: 'grp-1', name: 'Tea Party', members: ['Alice.png'], chats: ['gc-1'] };
+    const groupChatText = serializeJsonl([
+        { user_name: 'User', chat_metadata: {} },
+        { name: 'Alice', is_user: false, mes: 'Welcome to the tea party!' },
+    ]);
+    const worldObj = { entries: { '0': { uid: 0, key: ['clock'], content: 'A huge glowing tower.' } } };
+
+    const chatKey = devA.setItem(ENTITY_TYPES.CHAT, { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'chat1' }, chatText);
+    devA.setItem(ENTITY_TYPES.GROUP, { groupId: 'grp-1', name: 'Tea Party' }, canonicalizeJson(groupObj));
+    devA.setItem(ENTITY_TYPES.GROUP_CHAT, { chatId: 'gc-1' }, groupChatText);
+    const worldKey = devA.setItem(ENTITY_TYPES.WORLD, { name: 'Wonderland' }, canonicalizeJson(worldObj));
+
+    const engineA = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devA.localAdapter,
+        stateStore: devA.stateStore,
+        options: { deviceId: devA.deviceId },
+    });
+
+    // 1. Initial full sync from Device A
+    const r1 = await engineA.sync();
+    assert.equal(r1.uploadedCount, 4);
+    assert.equal(r1.downloadedCount, 0);
+    assert.equal(r1.errors.length, 0);
+    assert.ok(r1.uploadedGzBytes < r1.uploadedRawBytes, 'Gzip should reduce uploaded bytes');
+
+    // 2. Zero-change incremental sync — ONLY reads manifest + lock (0 blob PUT/GET)
+    dav.resetLog();
+    const r2 = await engineA.sync();
+    assert.equal(r2.uploadedCount, 0);
+    assert.equal(r2.downloadedCount, 0);
+    const manifestGets = dav.log.filter((l) => l.method === 'GET' && l.path === MANIFEST_FILE);
+    const manifestPuts = dav.log.filter((l) => l.method === 'PUT' && l.path === MANIFEST_FILE);
+    const blobOps = dav.log.filter((l) => l.path.startsWith('blobs/'));
+    assert.equal(manifestGets.length, 1);
+    assert.equal(manifestPuts.length, 0);
+    assert.equal(blobOps.length, 0);
+
+    // 3. Device B pulls everything
+    const engineB = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devB.localAdapter,
+        stateStore: devB.stateStore,
+        options: { deviceId: devB.deviceId },
+    });
+    const r3 = await engineB.sync();
+    assert.equal(r3.downloadedCount, 4);
+    assert.equal(devB.items.get(chatKey)?.content, chatText);
+    assert.equal(devB.items.get(worldKey)?.content, canonicalizeJson(worldObj));
+
+    // 4. Device B edits 1 chat + 1 world info -> only 2 blobs uploaded
+    dav.resetLog();
+    const editedChat = chatText + JSON.stringify({ name: 'User', is_user: true, mes: 'New turn from laptop' }) + '\n';
+    const editedWorld = canonicalizeJson({ entries: { '0': { uid: 0, key: ['clock', 'tower'], content: 'Updated lore.' } } });
+    devB.setItem(ENTITY_TYPES.CHAT, { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'chat1' }, editedChat);
+    devB.setItem(ENTITY_TYPES.WORLD, { name: 'Wonderland' }, editedWorld);
+    const r4 = await engineB.sync();
+    assert.equal(r4.uploadedCount, 2);
+    assert.equal(dav.log.filter((l) => l.method === 'PUT' && l.path.startsWith('blobs/')).length, 2);
+});
+
+test('keep-both conflict preserves both versions without data loss', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('linux-st', ['Alice']);
+    const devB = createMockDevice('laptop-tt', ['Alice']);
+
+    const baseChat = serializeJsonl([
+        { user_name: 'User', character_name: 'Alice', chat_metadata: {} },
+        { name: 'Alice', is_user: false, mes: 'Hello!' },
+    ]);
+    const meta = { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'session1' };
+    const chatKey = devA.setItem(ENTITY_TYPES.CHAT, meta, baseChat);
+
+    const engineA = new SyncEngine({ webdav: dav.createClient(), localAdapter: devA.localAdapter, stateStore: devA.stateStore, options: { deviceId: 'A' } });
+    const engineB = new SyncEngine({ webdav: dav.createClient(), localAdapter: devB.localAdapter, stateStore: devB.stateStore, options: { deviceId: 'B' } });
+
+    await engineA.sync();
+    await engineB.sync();
+
+    // Diverge on both sides
+    const chatA = baseChat + JSON.stringify({ name: 'User', is_user: true, mes: 'From server A' }) + '\n';
+    const chatB = baseChat + JSON.stringify({ name: 'User', is_user: true, mes: 'From laptop B' }) + '\n';
+    devA.setItem(ENTITY_TYPES.CHAT, meta, chatA);
+    devB.setItem(ENTITY_TYPES.CHAT, meta, chatB);
+
+    await engineA.sync();
+    const rB = await engineB.sync();
+
+    assert.equal(rB.conflictCount, 1);
+    assert.equal(rB.conflictCopies.length, 1);
+    assert.equal(devB.items.get(chatKey)?.content, chatB);
+    const conflictKey = Array.from(devB.items.keys()).find((k) => k.includes('[conflict-'));
+    assert.ok(conflictKey, 'Expected a conflict copy in Device B');
+    assert.equal(devB.items.get(conflictKey)?.content, chatA);
+
+    // Sync Device A so it also receives the preserved conflict copy
+    const rA2 = await engineA.sync();
+    assert.ok(rA2.downloadedCount >= 1);
+    assert.ok(devA.items.has(conflictKey), 'Device A should also receive the conflict copy');
+});
+
+test('safe delete prevents silent remote deletion and missing characters are reported', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('A', ['Alice', 'Bob']);
+    const devB = createMockDevice('B', ['Alice']); // Bob is missing on Device B!
+
+    const aliceMeta = { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'c1' };
+    const bobMeta = { characterDir: 'Bob', avatarUrl: 'Bob.png', chName: 'Bob', chatName: 'b1' };
+    const aliceKey = devA.setItem(ENTITY_TYPES.CHAT, aliceMeta, '{"mes":"hi"}\n');
+    devA.setItem(ENTITY_TYPES.CHAT, bobMeta, '{"mes":"bob hi"}\n');
+
+    const engineA = new SyncEngine({ webdav: dav.createClient(), localAdapter: devA.localAdapter, stateStore: devA.stateStore, options: { deviceId: 'A', safeDelete: true } });
+    const engineB = new SyncEngine({ webdav: dav.createClient(), localAdapter: devB.localAdapter, stateStore: devB.stateStore, options: { deviceId: 'B', safeDelete: true } });
+
+    await engineA.sync();
+    const rB = await engineB.sync();
+
+    assert.deepEqual(rB.missingCharacters, ['Bob']);
+    assert.ok(devB.items.has(aliceKey));
+    assert.equal(rB.downloadedCount, 1);
+
+    // Delete Alice locally on A -> safeDelete skips erasing remote
+    devA.items.delete(aliceKey);
+    const rA2 = await engineA.sync();
+    assert.equal(rA2.counts.deleteRemote, 1);
+    assert.equal(rA2.remoteDeletedSkipped.length, 1);
+    const rB2 = await engineB.sync();
+    assert.ok(devB.items.has(aliceKey), 'Alice chat should still exist on B under safeDelete');
+});
+
+test('mid-sync 503 rate limit saves checkpoint and resumes without re-uploading completed blobs', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('A', ['Alice']);
+    for (let i = 1; i <= 5; i++) {
+        devA.setItem(ENTITY_TYPES.CHAT, { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: `c${i}` }, `{"mes":"chat ${i}"}\n`);
+    }
+
+    // Fail after 3 PUTs (2 blobs + 1 checkpoint manifest uploaded, 3rd blob hits 503)
+    dav.setFailPutAfter(3);
+
+    const engineA = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devA.localAdapter,
+        stateStore: devA.stateStore,
+        options: { deviceId: 'A', checkpointEvery: 2 },
+    });
+
+    const partial = await engineA.sync();
+    assert.equal(partial.partial, true);
+    assert.equal(partial.rateLimited, true);
+    assert.equal(partial.uploadedCount, 2);
+    assert.equal(partial.remainingCount, 3);
+
+    // Now lift rate limit and resume
+    dav.setFailPutAfter(Infinity);
+    dav.resetLog();
+    const resumed = await engineA.sync();
+    assert.equal(resumed.partial, false);
+    assert.equal(resumed.rateLimited, false);
+    assert.equal(resumed.uploadedCount, 3, 'Should upload ONLY the 3 remaining chats');
+    assert.equal(dav.log.filter((l) => l.method === 'PUT' && l.path.startsWith('blobs/')).length, 3);
+});
