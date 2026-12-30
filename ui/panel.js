@@ -16,6 +16,14 @@ import {
 } from '../core/presets.js';
 import { formatBytes } from '../core/protocol.js';
 import { SyncEngine } from '../core/sync-engine.js';
+import {
+    calibrateTrafficState,
+    createDefaultTrafficState,
+    formatTrafficSize,
+    getTrafficSummary,
+    mergeTrafficStates,
+    normalizeTrafficState,
+} from '../core/traffic.js';
 import { WebDavClient } from '../core/webdav.js';
 import { IndexedDbStateStore, loadLocalPassword, saveLocalPassword } from './indexeddb-state.js';
 import {
@@ -50,6 +58,7 @@ export const DEFAULT_SETTINGS = {
     minIntervalMs: 260,
     autoPullOnStartup: false,
     frontendIntervalMinutes: 0,
+    jianguoyunTraffic: null,
 };
 
 /**
@@ -118,12 +127,15 @@ function formatReportSummary(report) {
         }
     } else {
         parts.push(`上传 ${report.uploadedCount}，下载 ${report.downloadedCount}，冲突 ${report.conflictCount}`);
-        if (report.uploadedRawBytes > 0) {
+        if (report.trafficUploadedBytes > 0 || report.trafficDownloadedBytes > 0) {
+            parts.push(`消耗流量 ↑${formatBytes(report.trafficUploadedBytes)} / ↓${formatBytes(report.trafficDownloadedBytes)}`);
+        } else if (report.uploadedRawBytes > 0) {
             const pct = Math.max(0, Math.round((1 - report.uploadedGzBytes / report.uploadedRawBytes) * 100));
             parts.push(`上传流量 ${formatBytes(report.uploadedRawBytes)} → ${formatBytes(report.uploadedGzBytes)} (省 ${pct}%)`);
         }
-        if (report.downloadedRawBytes > 0) {
-            parts.push(`下载 ${formatBytes(report.downloadedGzBytes)} (解压 ${formatBytes(report.downloadedRawBytes)})`);
+        if (report.uploadedRawBytes > 0 && report.trafficUploadedBytes > 0) {
+            const pct = Math.max(0, Math.round((1 - report.uploadedGzBytes / report.uploadedRawBytes) * 100));
+            parts.push(`Gzip 省 ${pct}%`);
         }
         if (report.requestsMade) {
             parts.push(`HTTP 请求 ${report.requestsMade} 次`);
@@ -351,6 +363,57 @@ export async function mountPanel(initialEnv) {
             <div id="stws_dav_summary" class="stws-check-body stws-muted"></div>
             <div id="stws_dav_status" class="stws-check-body stws-muted">尚未检测，点击「测试连接」验证读写与 CORS 代理。</div>
           </div>
+
+          <div id="stws_jgy_traffic_card" class="stws-check-item" style="display:none;">
+            <div class="stws-check-head">
+              <b>坚果云月度流量</b>
+              <span class="stws-row stws-gap-sm">
+                <span id="stws_jgy_cycle" class="stws-muted"></span>
+                <button id="stws_btn_jgy_calibrate" class="menu_button stws-btn-sm" type="button">校准</button>
+              </span>
+            </div>
+            <div class="stws-quota-list">
+              <div class="stws-quota-row">
+                <div class="stws-quota-bar"><div id="stws_jgy_up_fill" class="stws-quota-fill stws-quota-fill-up"></div></div>
+                <div id="stws_jgy_up_text" class="stws-quota-text">上传 0.00 MB / 1.00 GB ｜ 剩余 1.00 GB</div>
+              </div>
+              <div class="stws-quota-row">
+                <div class="stws-quota-bar"><div id="stws_jgy_down_fill" class="stws-quota-fill stws-quota-fill-down"></div></div>
+                <div id="stws_jgy_down_text" class="stws-quota-text">下载 0.00 MB / 3.00 GB ｜ 剩余 3.00 GB</div>
+              </div>
+            </div>
+            <div id="stws_jgy_cal_form" class="stws-cal-form" style="display:none;">
+              <div class="stws-grid-2">
+                <div>
+                  <label>已用上传 (MB)</label>
+                  <input id="stws_cal_up_mb" type="number" min="0" step="0.01" class="text_pole" />
+                </div>
+                <div>
+                  <label>已用下载 (MB)</label>
+                  <input id="stws_cal_down_mb" type="number" min="0" step="0.01" class="text_pole" />
+                </div>
+                <div>
+                  <label>上传限额 (GB)</label>
+                  <input id="stws_cal_up_gb" type="number" min="0.1" step="0.1" class="text_pole" />
+                </div>
+                <div>
+                  <label>下载限额 (GB)</label>
+                  <input id="stws_cal_down_gb" type="number" min="0.1" step="0.1" class="text_pole" />
+                </div>
+              </div>
+              <div class="stws-grid-2">
+                <div>
+                  <label>每月重置日 (1-28)</label>
+                  <input id="stws_cal_reset_day" type="number" min="1" max="28" class="text_pole" />
+                </div>
+                <div class="stws-row stws-cal-actions">
+                  <button id="stws_btn_cal_save" class="menu_button stws-btn-sm stws-btn-primary" type="button">保存校准</button>
+                  <button id="stws_btn_cal_reset" class="menu_button stws-btn-sm" type="button">重置本月</button>
+                </div>
+              </div>
+              <div class="stws-muted">坚果云 WebDAV 无剩余流量接口，此处按同步实际流量自动累计（经 manifest 多端共享），可对照坚果云网页端校准。</div>
+            </div>
+          </div>
         </div>
 
         <div class="stws-group">
@@ -572,6 +635,82 @@ export async function mountPanel(initialEnv) {
         }
     };
 
+    const renderJianguoyunTraffic = () => {
+        const card = $('#stws_jgy_traffic_card');
+        if (!card) return;
+        const isJgy = settings.providerId === 'jianguoyun';
+        card.style.display = isJgy ? '' : 'none';
+        if (!isJgy) return;
+
+        const summary = getTrafficSummary(settings.jianguoyunTraffic);
+        settings.jianguoyunTraffic = {
+            cycleKey: summary.cycleKey,
+            resetDay: summary.resetDay,
+            uploadLimitBytes: summary.uploadLimitBytes,
+            downloadLimitBytes: summary.downloadLimitBytes,
+            uploadedBytes: summary.uploadedBytes,
+            downloadedBytes: summary.downloadedBytes,
+            updatedAt: summary.updatedAt,
+            calibratedAt: summary.calibratedAt,
+        };
+
+        const cycleEl = $('#stws_jgy_cycle');
+        if (cycleEl) cycleEl.textContent = `${summary.cycleKey} 起`;
+
+        const applyBar = (fillSel, textSel, label, used, limit, remaining, pct) => {
+            const fill = $(fillSel);
+            if (fill) {
+                fill.style.width = `${pct.toFixed(2)}%`;
+                fill.classList.remove('stws-quota-warn', 'stws-quota-danger');
+                if (pct >= 95) fill.classList.add('stws-quota-danger');
+                else if (pct >= 80) fill.classList.add('stws-quota-warn');
+            }
+            const textEl = $(textSel);
+            if (textEl) {
+                textEl.textContent = `${label} ${formatTrafficSize(used)} / ${formatTrafficSize(limit)} ｜ 剩余 ${formatTrafficSize(remaining)}`;
+            }
+        };
+
+        applyBar(
+            '#stws_jgy_up_fill',
+            '#stws_jgy_up_text',
+            '上传',
+            summary.uploadedBytes,
+            summary.uploadLimitBytes,
+            summary.remainingUploadBytes,
+            summary.uploadPct
+        );
+        applyBar(
+            '#stws_jgy_down_fill',
+            '#stws_jgy_down_text',
+            '下载',
+            summary.downloadedBytes,
+            summary.downloadLimitBytes,
+            summary.remainingDownloadBytes,
+            summary.downloadPct
+        );
+    };
+
+    const hydrateCalibrationInputs = () => {
+        const summary = getTrafficSummary(settings.jianguoyunTraffic);
+        const setInput = (sel, val) => {
+            const el = /** @type {HTMLInputElement | null} */ ($(sel));
+            if (el) el.value = String(val);
+        };
+        setInput('#stws_cal_up_mb', (summary.uploadedBytes / (1024 * 1024)).toFixed(2));
+        setInput('#stws_cal_down_mb', (summary.downloadedBytes / (1024 * 1024)).toFixed(2));
+        setInput('#stws_cal_up_gb', Number((summary.uploadLimitBytes / (1024 * 1024 * 1024)).toFixed(2)));
+        setInput('#stws_cal_down_gb', Number((summary.downloadLimitBytes / (1024 * 1024 * 1024)).toFixed(2)));
+        setInput('#stws_cal_reset_day', summary.resetDay);
+    };
+
+    const persistMergedTraffic = (incoming) => {
+        if (!incoming || settings.providerId !== 'jianguoyun') return;
+        settings.jianguoyunTraffic = mergeTrafficStates(settings.jianguoyunTraffic, incoming);
+        renderJianguoyunTraffic();
+        getStContext().saveSettingsDebounced?.();
+    };
+
     const updateDerivedUrlPreview = () => {
         const preset = getPresetById($val('#stws_provider_id').value);
         const serverUrl = preset.editableUrl ? $val('#stws_server_url').value.trim() : preset.serverUrl;
@@ -587,6 +726,7 @@ export async function mountPanel(initialEnv) {
             const effectiveProxy = resolveProxyMode(settings, env.isTauriTavern);
             summaryEl.textContent = `目标：${fullUrl || '未配置'} ｜ 传输：${proxyModeLabel(effectiveProxy)}`;
         }
+        renderJianguoyunTraffic();
         return fullUrl;
     };
 
@@ -806,6 +946,10 @@ export async function mountPanel(initialEnv) {
             const nextText = cfgData.nextRunAt ? `下次：${formatLocalTime(cfgData.nextRunAt)}` : '定时未启用';
             if (nextEl) nextEl.textContent = nextText;
 
+            if (stData.traffic) {
+                persistMergedTraffic(stData.traffic);
+            }
+
             if (statusEl && shouldDisplay) {
                 statusEl.style.display = '';
                 const stateLabel = stData.running ? '同步运行中' : '在线空闲';
@@ -941,10 +1085,11 @@ export async function mountPanel(initialEnv) {
         }
 
         isRunning = true;
-        setStatus(dryRun ? '预览中...' : '同步中...', dryRun ? '正在计算变更预览...' : '正在执行同步...');
+        setStatus(dryRun ? '预览中...' : '同步中...', dryRun ? '正在计算变更预览...' : '正在扫描待同步文件...');
         setProgress(true, 10, '正在连接 WebDAV...');
         try {
             const webdav = buildWebDavClient(settings, env.isTauriTavern);
+            const isJgy = settings.providerId === 'jianguoyun';
             const engine = new SyncEngine({
                 webdav,
                 localAdapter: adapter,
@@ -957,26 +1102,56 @@ export async function mountPanel(initialEnv) {
                     includeWorlds: settings.includeWorlds,
                     conflictStrategy: /** @type {any} */ (settings.conflictStrategy),
                     safeDelete: settings.safeDelete,
-                    onProgress: ({ phase, current, total, message }) => {
-                        const pct = phase === 'scan' ? 15 : (total > 0 ? Math.round((current / total) * 90) + 10 : 50);
-                        setProgress(true, pct, message);
+                    trafficState: isJgy ? normalizeTrafficState(settings.jianguoyunTraffic) : null,
+                    onProgress: ({ phase, current, total, counts, message }) => {
+                        if (phase === 'scan') {
+                            setProgress(true, 12, message);
+                            return;
+                        }
+                        if (phase === 'planned') {
+                            if (!dryRun && total > 0 && counts) {
+                                const detail = `上传 ${counts.push}，下载 ${counts.pull}${counts.conflict ? `，冲突 ${counts.conflict}` : ''}`;
+                                globalThis.toastr?.info(`开始同步：预计同步 ${total} 个文件（${detail}）`, 'WebDAV Sync');
+                            }
+                            setProgress(true, total > 0 ? 18 : 100, total > 0 ? `预计同步 ${total} 个文件` : '已是最新，无需同步');
+                            return;
+                        }
+                        // Never pop toast per file; update only the inline progress bar.
+                        const pct = total > 0 ? Math.round((current / total) * 80) + 18 : 50;
+                        setProgress(true, pct, `同步进度：${current} / ${total}`);
                     },
                 },
             });
 
             const report = await engine.sync({ dryRun, filterKeys, pullOnly });
+            if (isJgy && report.traffic) {
+                settings.jianguoyunTraffic = report.traffic;
+                renderJianguoyunTraffic();
+                getStContext().saveSettingsDebounced?.();
+            }
+
+            let reloadedChat = false;
             if (!dryRun && report.updatedLocalKeys.length > 0) {
                 const reloaded = await refreshUiAfterSync(report.updatedLocalKeys);
-                if (reloaded.reloadedChat) {
-                    globalThis.toastr?.info('当前打开的聊天已同步更新，已自动刷新。', 'WebDAV Sync');
-                }
+                reloadedChat = reloaded.reloadedChat;
             }
             renderReport(report, dryRun ? '变更预览' : (report.partial ? '部分同步完成（已保存断点）' : '同步完成'));
             setStatus(report.errors.length > 0 ? '有错误' : '完成', `上次操作：${new Date().toLocaleTimeString()}`);
-            if (!dryRun && !report.errors.length && !pullOnly) {
-                globalThis.toastr?.success(formatReportSummary(report), 'WebDAV Sync');
+            if (!dryRun) {
+                const trafficText = `消耗流量 ↑${formatBytes(report.trafficUploadedBytes || 0)} / ↓${formatBytes(report.trafficDownloadedBytes || 0)}`;
+                const transferred = report.uploadedCount + report.downloadedCount + report.conflictCount;
+                if (report.rateLimited) {
+                    globalThis.toastr?.warning(`同步中断（已保存断点，剩余 ${report.remainingCount} 项），${trafficText}`, 'WebDAV Sync');
+                } else if (report.errors.length > 0 && transferred === 0) {
+                    globalThis.toastr?.error(`同步失败：${report.errors[0].message}（${trafficText}）`, 'WebDAV Sync');
+                } else if (transferred === 0) {
+                    globalThis.toastr?.success(`同步完成：已是最新，${trafficText}`, 'WebDAV Sync');
+                } else {
+                    const summaryCounts = `上传 ${report.uploadedCount} 个、下载 ${report.downloadedCount} 个${report.conflictCount ? `、冲突 ${report.conflictCount} 个` : ''}`;
+                    globalThis.toastr?.success(`同步完成：${summaryCounts}，${trafficText}${reloadedChat ? '（已刷新当前聊天）' : ''}`, 'WebDAV Sync');
+                }
+                await refreshLogs();
             }
-            if (!dryRun) await refreshLogs();
         } catch (err) {
             setStatus('失败', '最近一次同步失败');
             renderReport({
@@ -1045,6 +1220,7 @@ export async function mountPanel(initialEnv) {
     });
     $('#stws_btn_srv_sync')?.addEventListener('click', async () => {
         setStatus('后端同步中...', '后端同步运行中...');
+        globalThis.toastr?.info('已触发后端同步，正在后台执行...', 'WebDAV Sync');
         const res = await fetch(`${SERVER_PLUGIN_BASE}/sync`, {
             method: 'POST',
             headers: getJsonHeaders(),
@@ -1052,17 +1228,79 @@ export async function mountPanel(initialEnv) {
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.report) {
+            if (data.report.traffic) {
+                settings.jianguoyunTraffic = data.report.traffic;
+                renderJianguoyunTraffic();
+                getStContext().saveSettingsDebounced?.();
+            }
             renderReport(data.report, '后端同步结果');
             setStatus('后端完成', `上次后端同步：${new Date().toLocaleTimeString()}`);
             if (data.report.updatedLocalKeys?.length > 0) {
                 await refreshUiAfterSync(data.report.updatedLocalKeys);
             }
+            const r = data.report;
+            const trafficText = `消耗流量 ↑${formatBytes(r.trafficUploadedBytes || 0)} / ↓${formatBytes(r.trafficDownloadedBytes || 0)}`;
+            globalThis.toastr?.success(`后端同步完成：上传 ${r.uploadedCount} 个、下载 ${r.downloadedCount} 个，${trafficText}`, 'WebDAV Sync');
             await refreshBackendStatus(false, false);
             await refreshLogs();
         } else {
             setStatus('后端失败', '后端同步失败');
             globalThis.toastr?.error(data.error || '后端同步失败。', 'WebDAV Sync');
         }
+    });
+
+    // Jianguoyun calibration drawer bindings
+    $('#stws_btn_jgy_calibrate')?.addEventListener('click', () => {
+        const form = $('#stws_jgy_cal_form');
+        if (!form) return;
+        const willOpen = form.style.display === 'none';
+        if (willOpen) hydrateCalibrationInputs();
+        form.style.display = willOpen ? '' : 'none';
+    });
+
+    const syncCalibrationToServer = async () => {
+        if (!env.serverPlugin.available) return;
+        try {
+            await fetch(`${SERVER_PLUGIN_BASE}/traffic`, {
+                method: 'POST',
+                headers: getJsonHeaders(),
+                body: JSON.stringify({ traffic: settings.jianguoyunTraffic }),
+            });
+        } catch {
+            // Ignore server sync failure when calibrating frontend.
+        }
+    };
+
+    $('#stws_btn_cal_save')?.addEventListener('click', async () => {
+        settings.jianguoyunTraffic = calibrateTrafficState(settings.jianguoyunTraffic, {
+            uploadedMb: Number($val('#stws_cal_up_mb').value),
+            downloadedMb: Number($val('#stws_cal_down_mb').value),
+            uploadLimitGb: Number($val('#stws_cal_up_gb').value),
+            downloadLimitGb: Number($val('#stws_cal_down_gb').value),
+            resetDay: Number($val('#stws_cal_reset_day').value),
+        });
+        renderJianguoyunTraffic();
+        getStContext().saveSettingsDebounced?.();
+        await syncCalibrationToServer();
+        const form = $('#stws_jgy_cal_form');
+        if (form) form.style.display = 'none';
+        globalThis.toastr?.success('坚果云流量校准已保存。', 'WebDAV Sync');
+    });
+
+    $('#stws_btn_cal_reset')?.addEventListener('click', async () => {
+        const rd = Number($val('#stws_cal_reset_day').value || 1);
+        settings.jianguoyunTraffic = calibrateTrafficState(createDefaultTrafficState(new Date(), rd), {
+            uploadedMb: 0,
+            downloadedMb: 0,
+            uploadLimitGb: Number($val('#stws_cal_up_gb').value || 1),
+            downloadLimitGb: Number($val('#stws_cal_down_gb').value || 3),
+            resetDay: rd,
+        });
+        renderJianguoyunTraffic();
+        getStContext().saveSettingsDebounced?.();
+        await syncCalibrationToServer();
+        hydrateCalibrationInputs();
+        globalThis.toastr?.info('已重置本月流量统计。', 'WebDAV Sync');
     });
 
     $('#stws_btn_check_backend')?.addEventListener('click', () => refreshBackendStatus(true, true));

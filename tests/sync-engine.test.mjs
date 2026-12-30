@@ -393,3 +393,56 @@ test('character card sync is disabled by default and syncs PNG bytes losslessly 
     assert.deepEqual(devB.items.get(conflictCharKey)?.content, pngA2);
     assert.deepEqual(devB.items.get(charKey)?.content, pngB);
 });
+
+test('emits single planned event with total count and tracks HTTP traffic across devices', async () => {
+    const dav = createMockDavServer();
+    const devA = createMockDevice('A', ['Alice']);
+    const devB = createMockDevice('B', ['Alice']);
+    devA.setItem(ENTITY_TYPES.CHAT, { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'c1' }, '{"mes":"one"}\n');
+    devA.setItem(ENTITY_TYPES.CHAT, { characterDir: 'Alice', avatarUrl: 'Alice.png', chName: 'Alice', chatName: 'c2' }, '{"mes":"two"}\n');
+
+    /** @type {any[]} */
+    const events = [];
+    const engineA = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devA.localAdapter,
+        stateStore: devA.stateStore,
+        options: {
+            deviceId: 'A',
+            trafficState: {
+                cycleKey: '2026-12-01',
+                resetDay: 1,
+                uploadLimitBytes: 1024 * 1024 * 1024,
+                downloadLimitBytes: 3 * 1024 * 1024 * 1024,
+                uploadedBytes: 0,
+                downloadedBytes: 0,
+                updatedAt: new Date().toISOString(),
+                calibratedAt: '',
+            },
+            onProgress: (evt) => events.push(evt),
+        },
+    });
+
+    const rA = await engineA.sync();
+    const plannedEvents = events.filter((e) => e.phase === 'planned');
+    assert.equal(plannedEvents.length, 1);
+    assert.equal(plannedEvents[0].total, 2);
+    assert.ok(rA.trafficUploadedBytes > 0);
+    assert.ok(rA.traffic);
+    assert.equal(rA.traffic.uploadedBytes, rA.trafficUploadedBytes);
+
+    // Device B reads manifest and receives synced traffic stats from A + its own download delta
+    const engineB = new SyncEngine({
+        webdav: dav.createClient(),
+        localAdapter: devB.localAdapter,
+        stateStore: devB.stateStore,
+        options: {
+            deviceId: 'B',
+            trafficState: rA.traffic,
+        },
+    });
+    const rB = await engineB.sync();
+    assert.ok(rB.trafficDownloadedBytes > 0);
+    assert.ok(rB.traffic);
+    assert.ok(rB.traffic.downloadedBytes >= rB.trafficDownloadedBytes);
+});

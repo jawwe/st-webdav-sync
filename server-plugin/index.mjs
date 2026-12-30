@@ -7,8 +7,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXTENSION_VERSION } from '../core/presets.js';
+import { EXTENSION_VERSION, inferProviderFromBaseUrl } from '../core/presets.js';
 import { SyncEngine } from '../core/sync-engine.js';
+import { normalizeTrafficState } from '../core/traffic.js';
 import { WebDavClient } from '../core/webdav.js';
 import { FileStateStore, FsLocalAdapter, writeFileAtomic } from './fs-adapter.mjs';
 import { DailyScheduler } from './scheduler.mjs';
@@ -117,6 +118,8 @@ async function runSync(opts = {}) {
     try {
         const targetDir = opts.userDataDir || resolveUserDataDir();
         const adapter = new FsLocalAdapter(targetDir);
+        const isJianguoyun = inferProviderFromBaseUrl(config.baseUrl).providerId === 'jianguoyun';
+        const storedTraffic = isJianguoyun ? normalizeTrafficState(await stateStore.getTraffic()) : null;
         const engine = new SyncEngine({
             webdav: createWebDav(),
             localAdapter: adapter,
@@ -129,6 +132,7 @@ async function runSync(opts = {}) {
                 includeWorlds: Boolean(config.includeWorlds),
                 conflictStrategy: /** @type {any} */ (config.conflictStrategy || 'keep-both'),
                 safeDelete: Boolean(config.safeDelete),
+                trafficState: storedTraffic,
             },
         });
 
@@ -136,11 +140,18 @@ async function runSync(opts = {}) {
             dryRun: Boolean(opts.dryRun),
             forceUnlock: Boolean(opts.forceUnlock),
         });
+
+        let latestTraffic = null;
+        if (isJianguoyun && report.traffic) {
+            latestTraffic = report.traffic;
+            await stateStore.setTraffic(latestTraffic);
+        }
+
         if (!opts.dryRun) {
             lastReport = report;
             lastSyncAt = report.finishedAt || new Date().toISOString();
         }
-        return report;
+        return { ...report, traffic: latestTraffic };
     } finally {
         running = false;
     }
@@ -255,9 +266,27 @@ export async function init(router) {
         }
     });
 
+    router.post('/traffic', async (req, res) => {
+        try {
+            const incoming = req.body?.traffic;
+            if (!incoming || typeof incoming !== 'object') {
+                res.status(400).json({ ok: false, error: 'Missing traffic payload' });
+                return;
+            }
+            const normalized = normalizeTrafficState(incoming);
+            await stateStore.setTraffic(normalized);
+            res.json({ ok: true, traffic: normalized });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err?.message || String(err) });
+        }
+    });
+
     router.get('/status', async (req, res) => {
         const since = String(req.query?.since || '');
-        const logs = await stateStore.getLogs();
+        const [logs, traffic] = await Promise.all([
+            stateStore.getLogs(),
+            stateStore.getTraffic(),
+        ]);
         /** @type {Set<string>} */
         const updatedKeys = new Set();
         if (since) {
@@ -272,6 +301,7 @@ export async function init(router) {
             running,
             lastSyncAt,
             lastReport,
+            traffic: traffic ? normalizeTrafficState(traffic) : null,
             nextRunAt: scheduler?.getNextRunAt() || null,
             updatedKeysSince: Array.from(updatedKeys),
         });

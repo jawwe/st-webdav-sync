@@ -294,7 +294,7 @@ export class FileStateStore {
     constructor(filePath, maxLogs = 40) {
         this.filePath = path.resolve(filePath);
         this.maxLogs = maxLogs;
-        /** @type {{ baselines: Record<string, any>, logs: any[], lastSyncAt: string } | null} */
+        /** @type {{ baselines: Record<string, any>, logs: any[], lastSyncAt: string, traffic: any } | null} */
         this._cache = null;
     }
 
@@ -306,9 +306,10 @@ export class FileStateStore {
                 baselines: raw?.baselines && typeof raw.baselines === 'object' ? raw.baselines : {},
                 logs: Array.isArray(raw?.logs) ? raw.logs : [],
                 lastSyncAt: raw?.lastSyncAt || '',
+                traffic: raw?.traffic && typeof raw.traffic === 'object' ? raw.traffic : null,
             };
         } catch {
-            this._cache = { baselines: {}, logs: [], lastSyncAt: '' };
+            this._cache = { baselines: {}, logs: [], lastSyncAt: '', traffic: null };
         }
         return this._cache;
     }
@@ -363,5 +364,19 @@ export class FileStateStore {
     async getLastSyncAt() {
         const data = await this._load();
         return data.lastSyncAt || '';
+    }
+
+    async getTraffic() {
+        const data = await this._load();
+        return data.traffic || null;
+    }
+
+    /**
+     * @param {any} traffic
+     */
+    async setTraffic(traffic) {
+        const data = await this._load();
+        data.traffic = traffic || null;
+        await this._save();
     }
 }

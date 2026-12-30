@@ -24,6 +24,7 @@ import {
     makeConflictName,
     makeLogicalKey,
 } from './protocol.js';
+import { addTrafficUsage, mergeTrafficStates } from './traffic.js';
 import { WebDavRateLimitError } from './webdav.js';
 
 export class SyncLockError extends Error {
@@ -147,7 +148,8 @@ export class SyncEngine {
      *     safeDelete?: boolean,
      *     checkpointEvery?: number,
      *     lockTtlMs?: number,
-     *     onProgress?: ((evt: { phase: string, current: number, total: number, message: string }) => void) | null,
+     *     trafficState?: import('./traffic.js').TrafficState | null,
+     *     onProgress?: ((evt: { phase: string, current: number, total: number, message: string, counts?: Record<string, number> }) => void) | null,
      *   }
      * }} params
      */
@@ -165,6 +167,7 @@ export class SyncEngine {
             safeDelete: options.safeDelete ?? true,
             checkpointEvery: Math.max(1, Number(options.checkpointEvery ?? 20)),
             lockTtlMs: Math.max(30_000, Number(options.lockTtlMs ?? 10 * 60 * 1000)),
+            trafficState: options.trafficState || null,
             onProgress: options.onProgress || null,
         };
     }
@@ -199,12 +202,21 @@ export class SyncEngine {
     }
 
     /**
-     * @param {import('./protocol.js').SyncManifest} manifest
+     * @param {import('./protocol.js').SyncManifest & { traffic?: any }} manifest
+     * @param {{ upDelta?: number, downDelta?: number }} [trafficDelta]
      * @returns {Promise<{ rawBytes: number, gzBytes: number }>}
      */
-    async _saveManifest(manifest) {
+    async _saveManifest(manifest, trafficDelta = {}) {
         manifest.updatedAt = new Date().toISOString();
         manifest.updatedBy = this.options.deviceId;
+        if (this.options.trafficState) {
+            const merged = mergeTrafficStates(this.options.trafficState, manifest.traffic);
+            manifest.traffic = addTrafficUsage(merged, {
+                uploadedBytes: trafficDelta.upDelta || 0,
+                downloadedBytes: trafficDelta.downDelta || 0,
+            });
+            this.options.trafficState = manifest.traffic;
+        }
         const json = JSON.stringify(manifest);
         const rawBytes = toUint8Array(json).byteLength;
         const gz = await gzipText(json);
@@ -441,6 +453,10 @@ export class SyncEngine {
         const startedAt = new Date().toISOString();
         const startMs = Date.now();
         const startReqCount = this.webdav.requestCount;
+        const startUpBytes = this.webdav.bytesUploaded || 0;
+        const startDownBytes = this.webdav.bytesDownloaded || 0;
+        let lastAccountedUpBytes = startUpBytes;
+        let lastAccountedDownBytes = startDownBytes;
 
         if (dryRun) {
             const plan = await this.buildPlan({ filterKeys: opts.filterKeys });
@@ -461,6 +477,18 @@ export class SyncEngine {
                 uploadedGzBytes: 0,
                 downloadedRawBytes: 0,
                 downloadedGzBytes: 0,
+                trafficUploadedBytes: Math.max(0, (this.webdav.bytesUploaded || 0) - startUpBytes),
+                trafficDownloadedBytes: Math.max(0, (this.webdav.bytesDownloaded || 0) - startDownBytes),
+                remoteTraffic: /** @type {any} */ (plan.manifest).traffic || null,
+                traffic: this.options.trafficState
+                    ? addTrafficUsage(
+                        mergeTrafficStates(this.options.trafficState, /** @type {any} */ (plan.manifest).traffic),
+                        {
+                            uploadedBytes: Math.max(0, (this.webdav.bytesUploaded || 0) - startUpBytes),
+                            downloadedBytes: Math.max(0, (this.webdav.bytesDownloaded || 0) - startDownBytes),
+                        }
+                    )
+                    : null,
                 updatedLocalKeys: [],
                 conflictCopies: [],
                 remoteDeletedSkipped: [],
@@ -491,6 +519,10 @@ export class SyncEngine {
             uploadedGzBytes: 0,
             downloadedRawBytes: 0,
             downloadedGzBytes: 0,
+            trafficUploadedBytes: 0,
+            trafficDownloadedBytes: 0,
+            remoteTraffic: /** @type {any} */ (null),
+            traffic: /** @type {any} */ (null),
             updatedLocalKeys: /** @type {string[]} */ ([]),
             conflictCopies: /** @type {Array<{ original: string, copy: string }>} */ ([]),
             remoteDeletedSkipped: /** @type {string[]} */ ([]),
@@ -510,6 +542,7 @@ export class SyncEngine {
             const { manifest } = plan;
             report.counts = plan.counts;
             report.missingCharacters = plan.missingCharacters;
+            report.remoteTraffic = /** @type {any} */ (manifest).traffic || null;
 
             // Backfill baselines for noop items whose quickSig changed (e.g. identical content rewritten).
             for (const item of plan.actions) {
@@ -551,11 +584,29 @@ export class SyncEngine {
                 return rank(a.type) - rank(b.type);
             });
 
+            this.options.onProgress?.({
+                phase: 'planned',
+                current: 0,
+                total: workQueue.length,
+                counts: plan.counts,
+                message: workQueue.length > 0 ? `预计同步 ${workQueue.length} 个文件` : '已是最新，无需同步',
+            });
+
             const flushCheckpoint = async () => {
                 if (manifestDirty) {
-                    const mBytes = await this._saveManifest(manifest);
+                    const curUp = this.webdav.bytesUploaded || 0;
+                    const curDown = this.webdav.bytesDownloaded || 0;
+                    const mBytes = await this._saveManifest(manifest, {
+                        upDelta: Math.max(0, curUp - lastAccountedUpBytes),
+                        downDelta: Math.max(0, curDown - lastAccountedDownBytes),
+                    });
+                    // Keep pointer at pre-manifest bytes so the manifest PUT itself
+                    // is included in final traffic accounting (no under-count).
+                    lastAccountedUpBytes = curUp;
+                    lastAccountedDownBytes = curDown;
                     report.uploadedRawBytes += mBytes.rawBytes;
                     report.uploadedGzBytes += mBytes.gzBytes;
+                    report.remoteTraffic = /** @type {any} */ (manifest).traffic || report.remoteTraffic;
                     manifestDirty = false;
                 }
                 if (Object.keys(pendingBaselines).length > 0) {
@@ -778,7 +829,15 @@ export class SyncEngine {
             } else if (manifestDirty) {
                 // Attempt saving manifest checkpoint even after rate limit hit; ignore if still blocked.
                 try {
-                    await this._saveManifest(manifest);
+                    const curUp = this.webdav.bytesUploaded || 0;
+                    const curDown = this.webdav.bytesDownloaded || 0;
+                    await this._saveManifest(manifest, {
+                        upDelta: Math.max(0, curUp - lastAccountedUpBytes),
+                        downDelta: Math.max(0, curDown - lastAccountedDownBytes),
+                    });
+                    lastAccountedUpBytes = curUp;
+                    lastAccountedDownBytes = curDown;
+                    report.remoteTraffic = /** @type {any} */ (manifest).traffic || report.remoteTraffic;
                 } catch {
                     // Already persisted local baselines; remote manifest will catch up safely on next run.
                 }
@@ -788,6 +847,17 @@ export class SyncEngine {
             report.finishedAt = new Date().toISOString();
             report.durationMs = Date.now() - startMs;
             report.requestsMade = this.webdav.requestCount - startReqCount;
+            report.trafficUploadedBytes = Math.max(0, (this.webdav.bytesUploaded || 0) - startUpBytes);
+            report.trafficDownloadedBytes = Math.max(0, (this.webdav.bytesDownloaded || 0) - startDownBytes);
+            if (this.options.trafficState) {
+                const baseTraffic = mergeTrafficStates(this.options.trafficState, report.remoteTraffic);
+                const unaccUp = Math.max(0, (this.webdav.bytesUploaded || 0) - lastAccountedUpBytes);
+                const unaccDown = Math.max(0, (this.webdav.bytesDownloaded || 0) - lastAccountedDownBytes);
+                report.traffic = addTrafficUsage(baseTraffic, {
+                    uploadedBytes: unaccUp,
+                    downloadedBytes: unaccDown,
+                });
+            }
             if (typeof this.stateStore.appendLog === 'function') {
                 await this.stateStore.appendLog({
                     ...report,

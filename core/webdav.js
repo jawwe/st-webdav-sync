@@ -159,6 +159,8 @@ export class WebDavClient {
         this._queue = Promise.resolve();
         this._lastRequestAt = 0;
         this.requestCount = 0;
+        this.bytesUploaded = 0;
+        this.bytesDownloaded = 0;
     }
 
     /**
@@ -311,7 +313,9 @@ export class WebDavClient {
             });
         }
         const buf = await res.arrayBuffer();
-        return new Uint8Array(buf);
+        const out = new Uint8Array(buf);
+        this.bytesDownloaded += out.byteLength;
+        return out;
     }
 
     /**
@@ -376,6 +380,7 @@ export class WebDavClient {
                 url: relPath,
             });
         }
+        this.bytesUploaded += bytes.byteLength;
     }
 
     /**
