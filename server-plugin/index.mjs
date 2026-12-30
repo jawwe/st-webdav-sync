@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EXTENSION_VERSION } from '../core/presets.js';
 import { SyncEngine } from '../core/sync-engine.js';
 import { WebDavClient } from '../core/webdav.js';
 import { FileStateStore, FsLocalAdapter, writeFileAtomic } from './fs-adapter.mjs';
@@ -170,7 +171,7 @@ export async function init(router) {
         res.json({
             ok: true,
             id: info.id,
-            version: '0.1.0',
+            version: EXTENSION_VERSION,
             platform: process.platform,
             running,
             scheduleEnabled: config.scheduleEnabled,

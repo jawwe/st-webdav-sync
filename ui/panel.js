@@ -1,7 +1,19 @@
 /**
- * Settings panel UI, sync orchestration bindings, and progress/report rendering.
+ * 3-tab settings panel UI, sync orchestration bindings, WebDAV provider presets,
+ * backend health checks, update checks, and progress/report/log rendering.
  */
 
+import {
+    EXTENSION_VERSION,
+    REMOTE_MANIFEST_URL,
+    REPO_URL,
+    WEBDAV_PRESETS,
+    compareSemver,
+    composeWebDavBaseUrl,
+    getPresetById,
+    inferProviderFromBaseUrl,
+    normalizeFolderName,
+} from '../core/presets.js';
 import { formatBytes } from '../core/protocol.js';
 import { SyncEngine } from '../core/sync-engine.js';
 import { WebDavClient } from '../core/webdav.js';
@@ -9,6 +21,7 @@ import { IndexedDbStateStore, loadLocalPassword, saveLocalPassword } from './ind
 import {
     SERVER_PLUGIN_BASE,
     StFrontendAdapter,
+    detectEnvironment,
     getActiveChatKey,
     getJsonHeaders,
     getStContext,
@@ -18,6 +31,9 @@ import {
 export const SETTINGS_KEY = 'st_webdav_sync';
 
 export const DEFAULT_SETTINGS = {
+    providerId: 'jianguoyun',
+    customServerUrl: '',
+    syncFolder: 'st-sync',
     baseUrl: 'https://dav.jianguoyun.com/dav/st-sync/',
     username: '',
     password: '',
@@ -62,7 +78,7 @@ function makeDefaultDeviceId(isTauriTavern) {
 }
 
 /**
- * Resolve effective WebDAV proxy mode from settings and runtime environment.
+ * Resolve effective WebDAV proxy mode from settings.
  * @param {typeof DEFAULT_SETTINGS} settings
  * @param {boolean} isTauriTavern
  * @returns {'direct' | 'st-proxy' | 'custom-proxy'}
@@ -75,6 +91,17 @@ function resolveProxyMode(settings, isTauriTavern) {
         return settings.proxyMode;
     }
     return 'st-proxy';
+}
+
+/**
+ * Human-readable label for proxy mode.
+ * @param {string} mode
+ * @returns {string}
+ */
+function proxyModeLabel(mode) {
+    if (mode === 'direct') return '直连';
+    if (mode === 'custom-proxy') return '自定义代理';
+    return '内置 /proxy';
 }
 
 /**
@@ -110,6 +137,7 @@ function formatReportSummary(report) {
 
 /**
  * Load and initialize extension settings cleanly inside `context.extensionSettings`.
+ * Migrates legacy settings that only stored `baseUrl`.
  * @param {boolean} isTauriTavern
  * @returns {typeof DEFAULT_SETTINGS}
  */
@@ -117,9 +145,24 @@ export function loadSettings(isTauriTavern) {
     const ctx = getStContext();
     ctx.extensionSettings[SETTINGS_KEY] = ctx.extensionSettings[SETTINGS_KEY] || {};
     const store = ctx.extensionSettings[SETTINGS_KEY];
+
+    const needsMigration = store.providerId === undefined && typeof store.baseUrl === 'string' && store.baseUrl.trim() !== '';
+    if (needsMigration) {
+        const inferred = inferProviderFromBaseUrl(store.baseUrl);
+        store.providerId = inferred.providerId;
+        store.customServerUrl = inferred.customServerUrl;
+        store.syncFolder = inferred.syncFolder;
+    }
+
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (store[k] === undefined) store[k] = v;
     }
+
+    // Ensure derived baseUrl stays consistent with providerId + syncFolder.
+    const preset = getPresetById(store.providerId);
+    const serverUrl = preset.editableUrl ? (store.customServerUrl || preset.serverUrl) : preset.serverUrl;
+    store.baseUrl = composeWebDavBaseUrl(serverUrl, store.syncFolder);
+
     if (!store.deviceId) {
         store.deviceId = makeDefaultDeviceId(isTauriTavern);
         ctx.saveSettingsDebounced?.();
@@ -159,11 +202,63 @@ function buildWebDavClient(settings, isTauriTavern) {
 }
 
 /**
- * Mount the extension UI panel into `#extensions_settings2` (fallback `#extensions_settings`).
- * @param {{ isTauriTavern: boolean, serverPlugin: { available: boolean, info?: any } }} env
+ * Fetch remote manifest.json to check for newer extension versions.
+ * Tries direct fetch first, falling back to `/proxy/` if blocked by CORS.
+ * @returns {Promise<{ ok: boolean, remoteVersion?: string, error?: string }>}
+ */
+async function fetchRemoteManifestVersion() {
+    const url = `${REMOTE_MANIFEST_URL}?t=${Date.now()}`;
+    const ctx = getStContext();
+
+    try {
+        const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+        if (res.ok) {
+            const data = await res.json();
+            if (data?.version) return { ok: true, remoteVersion: String(data.version) };
+        }
+    } catch {
+        // Try built-in proxy fallback below.
+    }
+
+    try {
+        const headers = typeof ctx.getRequestHeaders === 'function' ? { ...ctx.getRequestHeaders() } : {};
+        delete headers['Content-Type'];
+        delete headers['content-type'];
+        const res = await fetch(`/proxy/${encodeURIComponent(url)}`, {
+            method: 'GET',
+            headers,
+            cache: 'no-store',
+        });
+        if (!res.ok) {
+            return { ok: false, error: `HTTP ${res.status}` };
+        }
+        const data = await res.json();
+        if (data?.version) return { ok: true, remoteVersion: String(data.version) };
+        return { ok: false, error: '远端 manifest.json 缺少 version 字段' };
+    } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+    }
+}
+
+/**
+ * Format ISO timestamp into local short text.
+ * @param {string | null | undefined} iso
+ * @returns {string}
+ */
+function formatLocalTime(iso) {
+    if (!iso) return '无';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString();
+}
+
+/**
+ * Mount the 3-tab extension UI panel into `#extensions_settings2` (fallback `#extensions_settings`).
+ * @param {{ isTauriTavern: boolean, serverPlugin: { available: boolean, info?: any } }} initialEnv
  * @returns {Promise<{ runFrontendSync: (opts?: any) => Promise<void> }>}
  */
-export async function mountPanel(env) {
+export async function mountPanel(initialEnv) {
+    const env = { ...initialEnv, serverPlugin: { ...initialEnv.serverPlugin } };
     const settings = loadSettings(env.isTauriTavern);
     const stateStore = new IndexedDbStateStore();
     const adapter = new StFrontendAdapter();
@@ -171,12 +266,14 @@ export async function mountPanel(env) {
     /** @type {number | null} */
     let intervalTimer = null;
 
-    const badgeText = env.isTauriTavern
-        ? 'TauriTavern（前端 + /proxy 代理）'
-        : env.serverPlugin.available
-            ? 'SillyTavern（已联动跨平台后端插件 ✓）'
-            : 'SillyTavern（纯前端模式）';
-    const badgeClass = env.serverPlugin.available ? 'stws-badge-server' : (env.isTauriTavern ? 'stws-badge-tauri' : 'stws-badge-web');
+    const initialPreset = getPresetById(settings.providerId);
+    const initialServerUrl = initialPreset.editableUrl
+        ? (settings.customServerUrl || initialPreset.serverUrl)
+        : initialPreset.serverUrl;
+
+    const presetOptionsHtml = WEBDAV_PRESETS.map((p) => (
+        `<option value="${escapeHtml(p.id)}" ${p.id === initialPreset.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+    )).join('');
 
     const rootHtml = `
 <div id="st_webdav_sync_container" class="extension_container">
@@ -187,33 +284,218 @@ export async function mountPanel(env) {
     </div>
     <div class="inline-drawer-content stws-panel">
       <div class="stws-row stws-between">
-        <span class="stws-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
-        <span id="stws_status_dot" class="stws-status-text">就绪</span>
+        <span id="stws_env_badge" class="stws-badge stws-badge-web">初始化中...</span>
+        <span class="stws-row stws-gap-sm">
+          <span class="stws-muted">v${escapeHtml(EXTENSION_VERSION)}</span>
+          <span id="stws_status_dot" class="stws-status-text">就绪</span>
+        </span>
       </div>
 
-      <div class="stws-group">
-        <label>WebDAV 目录地址（需提前在网盘创建该目录）</label>
-        <input id="stws_base_url" type="text" class="text_pole" placeholder="https://dav.jianguoyun.com/dav/st-sync/" value="${escapeHtml(settings.baseUrl)}" />
+      <div class="stws-tabs" role="tablist">
+        <button class="stws-tab-btn active" type="button" data-tab="status" role="tab">运行状态</button>
+        <button class="stws-tab-btn" type="button" data-tab="strategy" role="tab">同步策略</button>
+        <button class="stws-tab-btn" type="button" data-tab="webdav" role="tab">WebDAV 设置</button>
+      </div>
 
-        <div class="stws-grid-2">
-          <div>
-            <label>账号 / 邮箱</label>
-            <input id="stws_username" type="text" class="text_pole" placeholder="your@email.com" value="${escapeHtml(settings.username)}" />
+      <!-- TAB 1: Status, Backend Health, Update Check, WebDAV Status, Logs -->
+      <div class="stws-tab-pane active" data-pane="status">
+        <div class="stws-group">
+          <div class="stws-row stws-between">
+            <b>当前运行状态</b>
+            <span id="stws_runtime_state" class="stws-muted">空闲，等待操作</span>
           </div>
-          <div>
-            <label>应用密码（坚果云专用）</label>
-            <input id="stws_password" type="password" class="text_pole" placeholder="填写应用密码" value="${escapeHtml(getEffectivePassword(settings))}" />
+          <div class="stws-btn-row">
+            <button id="stws_btn_preview" class="menu_button" type="button">预览变更</button>
+            <button id="stws_btn_sync_all" class="menu_button stws-btn-primary" type="button">全量/增量同步</button>
+            <button id="stws_btn_sync_cur" class="menu_button" type="button">同步当前聊天</button>
+            <button id="stws_btn_srv_sync" class="menu_button" type="button" style="display:none;">触发后端同步</button>
+          </div>
+          <div id="stws_progress_wrap" class="stws-progress-wrap" style="display:none;">
+            <div class="stws-progress-bar"><div id="stws_progress_fill" class="stws-progress-fill"></div></div>
+            <div id="stws_progress_text" class="stws-muted"></div>
+          </div>
+          <div id="stws_report" class="stws-report" style="display:none;"></div>
+        </div>
+
+        <div class="stws-group">
+          <div class="stws-check-item">
+            <div class="stws-check-head">
+              <b>后端运行状态</b>
+              <button id="stws_btn_check_backend" class="menu_button stws-btn-sm" type="button">检查后端</button>
+            </div>
+            <div id="stws_backend_status" class="stws-check-body stws-muted">检测中...</div>
+          </div>
+
+          <div class="stws-check-item">
+            <div class="stws-check-head">
+              <b>版本与更新</b>
+              <span class="stws-row stws-gap-sm">
+                <a class="stws-link" href="${escapeHtml(REPO_URL)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <button id="stws_btn_check_update" class="menu_button stws-btn-sm" type="button">检查更新</button>
+              </span>
+            </div>
+            <div id="stws_update_status" class="stws-check-body stws-muted">当前版本 v${escapeHtml(EXTENSION_VERSION)}，点击「检查更新」获取最新版本。</div>
+          </div>
+
+          <div class="stws-check-item">
+            <div class="stws-check-head">
+              <b>WebDAV 连接情况</b>
+              <span class="stws-row stws-gap-sm">
+                <button id="stws_btn_test_status" class="menu_button stws-btn-sm" type="button">测试连接</button>
+                <button id="stws_btn_srv_test_status" class="menu_button stws-btn-sm" type="button" style="display:none;">后端测试</button>
+              </span>
+            </div>
+            <div id="stws_dav_summary" class="stws-check-body stws-muted"></div>
+            <div id="stws_dav_status" class="stws-check-body stws-muted">尚未检测，点击「测试连接」验证读写与 CORS 代理。</div>
           </div>
         </div>
 
-        <label class="checkbox_label stws-check">
-          <input id="stws_pwd_local" type="checkbox" ${settings.storePasswordLocalOnly ? 'checked' : ''} />
-          <span>密码仅保存在本设备 localStorage（不随酒馆设置导出）</span>
-        </label>
+        <div class="stws-group">
+          <div class="stws-row stws-between">
+            <b>运行日志</b>
+            <span class="stws-row stws-gap-sm">
+              <button id="stws_btn_refresh_logs" class="menu_button stws-btn-sm" type="button">刷新日志</button>
+              <button id="stws_btn_clear_base" class="menu_button stws-btn-sm" type="button">清空本地基线</button>
+            </span>
+          </div>
+          <div id="stws_logs" class="stws-logs"><div class="stws-muted">暂无同步日志</div></div>
+        </div>
+      </div>
 
-        <div class="stws-grid-2">
+      <!-- TAB 2: Sync Strategy -->
+      <div class="stws-tab-pane" data-pane="strategy">
+        <div class="stws-group">
+          <b>同步范围</b>
+          <div class="stws-checks-row">
+            <label class="checkbox_label stws-check">
+              <input id="stws_inc_chats" type="checkbox" ${settings.includeChats ? 'checked' : ''} />
+              <span>单聊</span>
+            </label>
+            <label class="checkbox_label stws-check">
+              <input id="stws_inc_groups" type="checkbox" ${settings.includeGroups ? 'checked' : ''} />
+              <span>群组与群聊</span>
+            </label>
+            <label class="checkbox_label stws-check">
+              <input id="stws_inc_worlds" type="checkbox" ${settings.includeWorlds ? 'checked' : ''} />
+              <span>世界书</span>
+            </label>
+            <label class="checkbox_label stws-check" title="角色卡 PNG 体积较大且不再二次压缩，会消耗更多 WebDAV 上传额度，默认关闭">
+              <input id="stws_inc_chars" type="checkbox" ${settings.includeCharacters ? 'checked' : ''} />
+              <span>角色卡 PNG（默认关闭）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="stws-group">
+          <b>冲突与限流策略</b>
+          <div class="stws-grid-2">
+            <div>
+              <label>冲突处理策略</label>
+              <select id="stws_conflict" class="text_pole">
+                <option value="keep-both" ${settings.conflictStrategy === 'keep-both' ? 'selected' : ''}>保留双方副本（推荐）</option>
+                <option value="prefer-remote" ${settings.conflictStrategy === 'prefer-remote' ? 'selected' : ''}>远端优先（本地存副本）</option>
+                <option value="prefer-local" ${settings.conflictStrategy === 'prefer-local' ? 'selected' : ''}>本地优先（远端存副本）</option>
+              </select>
+            </div>
+            <div>
+              <label>请求间隔 ms（防 503 限流）</label>
+              <input id="stws_interval_ms" type="number" min="0" max="5000" step="20" class="text_pole" value="${escapeHtml(settings.minIntervalMs)}" />
+            </div>
+          </div>
+          <label class="checkbox_label stws-check">
+            <input id="stws_safe_delete" type="checkbox" ${settings.safeDelete ? 'checked' : ''} />
+            <span>安全删除模式（不在对端静默物理删除）</span>
+          </label>
+        </div>
+
+        <div class="stws-group">
+          <b>前端自动同步与设备标识</b>
+          <div class="stws-grid-2">
+            <label class="checkbox_label stws-check">
+              <input id="stws_auto_pull" type="checkbox" ${settings.autoPullOnStartup ? 'checked' : ''} />
+              <span>启动时自动拉取更新</span>
+            </label>
+            <div>
+              <label>开页定时同步（分钟，0关闭）</label>
+              <input id="stws_fe_interval" type="number" min="0" max="1440" class="text_pole" value="${escapeHtml(settings.frontendIntervalMinutes)}" />
+            </div>
+          </div>
           <div>
-            <label>传输模式（解决 CORS）</label>
+            <label>设备标识（用于软锁与冲突日志）</label>
+            <input id="stws_device_id" type="text" class="text_pole" value="${escapeHtml(settings.deviceId)}" />
+          </div>
+        </div>
+
+        <div id="stws_srv_strategy_box" class="stws-group stws-server-box" style="display:none;">
+          <div class="stws-row stws-between">
+            <b>跨平台后端定时同步（无人值守）</b>
+            <span id="stws_srv_next" class="stws-muted">读取中...</span>
+          </div>
+          <div class="stws-grid-2">
+            <label class="checkbox_label stws-check">
+              <input id="stws_srv_enabled" type="checkbox" />
+              <span>启用每日定时同步</span>
+            </label>
+            <div>
+              <label>每日执行时间（本机时区）</label>
+              <input id="stws_srv_time" type="time" class="text_pole" value="05:00" />
+            </div>
+          </div>
+          <div class="stws-btn-row">
+            <button id="stws_btn_srv_save" class="menu_button stws-btn-primary" type="button">保存策略与连接配置到后端插件</button>
+          </div>
+        </div>
+        <div id="stws_srv_offline_hint" class="stws-group stws-muted">
+          未检测到后端插件。纯前端模式已可正常使用；若在原版 SillyTavern 需要关掉网页也在凌晨定时同步，可安装可选的跨平台后端插件后在「运行状态」页点击「检查后端」。
+        </div>
+      </div>
+
+      <!-- TAB 3: WebDAV Connection Settings -->
+      <div class="stws-tab-pane" data-pane="webdav">
+        <div class="stws-group">
+          <div>
+            <label>WebDAV 服务商预设</label>
+            <select id="stws_provider_id" class="text_pole">
+              ${presetOptionsHtml}
+            </select>
+            <div id="stws_provider_hint" class="stws-hint"></div>
+          </div>
+
+          <div>
+            <label>WebDAV 服务器根地址</label>
+            <input id="stws_server_url" type="text" class="text_pole" placeholder="https://dav.example.com/dav/" value="${escapeHtml(initialServerUrl)}" />
+          </div>
+
+          <div>
+            <label>同步文件夹名称（需提前在网盘创建，可填子路径如 ST/sync）</label>
+            <input id="stws_sync_folder" type="text" class="text_pole" placeholder="st-sync" value="${escapeHtml(settings.syncFolder)}" />
+          </div>
+
+          <div class="stws-url-preview">
+            <span class="stws-muted">最终同步地址：</span>
+            <code id="stws_final_url_preview"></code>
+          </div>
+        </div>
+
+        <div class="stws-group">
+          <div class="stws-grid-2">
+            <div>
+              <label>账号 / 邮箱</label>
+              <input id="stws_username" type="text" class="text_pole" placeholder="your@email.com" value="${escapeHtml(settings.username)}" />
+            </div>
+            <div>
+              <label>应用密码（第三方网盘专用）</label>
+              <input id="stws_password" type="password" class="text_pole" placeholder="填写应用密码" value="${escapeHtml(getEffectivePassword(settings))}" />
+            </div>
+          </div>
+
+          <label class="checkbox_label stws-check">
+            <input id="stws_pwd_local" type="checkbox" ${settings.storePasswordLocalOnly ? 'checked' : ''} />
+            <span>密码仅保存在本设备 localStorage（不随酒馆设置导出）</span>
+          </label>
+
+          <div>
+            <label>传输模式（解决浏览器 CORS）</label>
             <select id="stws_proxy_mode" class="text_pole">
               <option value="auto" ${settings.proxyMode === 'auto' ? 'selected' : ''}>自动（优先 /proxy 代理）</option>
               <option value="st-proxy" ${settings.proxyMode === 'st-proxy' ? 'selected' : ''}>内置 /proxy 代理</option>
@@ -221,113 +503,19 @@ export async function mountPanel(env) {
               <option value="custom-proxy" ${settings.proxyMode === 'custom-proxy' ? 'selected' : ''}>自定义代理 URL</option>
             </select>
           </div>
-          <div>
-            <label>设备标识</label>
-            <input id="stws_device_id" type="text" class="text_pole" value="${escapeHtml(settings.deviceId)}" />
+
+          <div id="stws_custom_proxy_row" style="${settings.proxyMode === 'custom-proxy' ? '' : 'display:none;'}">
+            <label>自定义代理 URL（支持 {url} 占位符）</label>
+            <input id="stws_proxy_url" type="text" class="text_pole" placeholder="https://your-worker.example.com/?url={url}" value="${escapeHtml(settings.proxyUrl)}" />
           </div>
-        </div>
 
-        <div id="stws_custom_proxy_row" style="${settings.proxyMode === 'custom-proxy' ? '' : 'display:none;'}">
-          <label>自定义代理 URL（支持 {url} 占位符）</label>
-          <input id="stws_proxy_url" type="text" class="text_pole" placeholder="https://your-worker.example.com/?url={url}" value="${escapeHtml(settings.proxyUrl)}" />
-        </div>
-      </div>
-
-      <div class="stws-group">
-        <div class="stws-checks-row">
-          <label class="checkbox_label stws-check">
-            <input id="stws_inc_chats" type="checkbox" ${settings.includeChats ? 'checked' : ''} />
-            <span>单聊</span>
-          </label>
-          <label class="checkbox_label stws-check">
-            <input id="stws_inc_groups" type="checkbox" ${settings.includeGroups ? 'checked' : ''} />
-            <span>群组与群聊</span>
-          </label>
-          <label class="checkbox_label stws-check">
-            <input id="stws_inc_worlds" type="checkbox" ${settings.includeWorlds ? 'checked' : ''} />
-            <span>世界书</span>
-          </label>
-          <label class="checkbox_label stws-check" title="角色卡 PNG 体积较大且不再二次压缩，会消耗更多 WebDAV 上传额度，默认关闭">
-            <input id="stws_inc_chars" type="checkbox" ${settings.includeCharacters ? 'checked' : ''} />
-            <span>角色卡 PNG（默认关闭）</span>
-          </label>
-        </div>
-
-        <div class="stws-grid-2">
-          <div>
-            <label>冲突处理策略</label>
-            <select id="stws_conflict" class="text_pole">
-              <option value="keep-both" ${settings.conflictStrategy === 'keep-both' ? 'selected' : ''}>保留双方副本（推荐）</option>
-              <option value="prefer-remote" ${settings.conflictStrategy === 'prefer-remote' ? 'selected' : ''}>远端优先（本地存副本）</option>
-              <option value="prefer-local" ${settings.conflictStrategy === 'prefer-local' ? 'selected' : ''}>本地优先（远端存副本）</option>
-            </select>
+          <div class="stws-btn-row">
+            <button id="stws_btn_test" class="menu_button stws-btn-primary" type="button">测试连接</button>
+            <button id="stws_btn_srv_save_dav" class="menu_button" type="button" style="display:none;">同步连接配置到后端插件</button>
           </div>
-          <div>
-            <label>请求间隔 ms（坚果云限流保护）</label>
-            <input id="stws_interval_ms" type="number" min="0" max="5000" step="20" class="text_pole" value="${escapeHtml(settings.minIntervalMs)}" />
-          </div>
-        </div>
-
-        <label class="checkbox_label stws-check">
-          <input id="stws_safe_delete" type="checkbox" ${settings.safeDelete ? 'checked' : ''} />
-          <span>安全删除模式（不在对端静默物理删除）</span>
-        </label>
-
-        <div class="stws-grid-2">
-          <label class="checkbox_label stws-check">
-            <input id="stws_auto_pull" type="checkbox" ${settings.autoPullOnStartup ? 'checked' : ''} />
-            <span>启动时自动拉取更新</span>
-          </label>
-          <div>
-            <label>开页定时同步（分钟，0关闭）</label>
-            <input id="stws_fe_interval" type="number" min="0" max="1440" class="text_pole" value="${escapeHtml(settings.frontendIntervalMinutes)}" />
-          </div>
+          <div id="stws_dav_test_feedback" class="stws-report" style="display:none;"></div>
         </div>
       </div>
-
-      ${env.serverPlugin.available ? `
-      <div class="stws-group stws-server-box">
-        <div class="stws-row stws-between">
-          <b>跨平台后端插件（无人值守定时同步）</b>
-          <span id="stws_srv_next" class="stws-muted">读取中...</span>
-        </div>
-        <div class="stws-grid-2">
-          <label class="checkbox_label stws-check">
-            <input id="stws_srv_enabled" type="checkbox" />
-            <span>启用每日定时同步</span>
-          </label>
-          <div>
-            <label>每日执行时间（本机时区）</label>
-            <input id="stws_srv_time" type="time" class="text_pole" value="05:00" />
-          </div>
-        </div>
-        <div class="stws-btn-row">
-          <button id="stws_btn_srv_save" class="menu_button" type="button">保存到后端插件</button>
-          <button id="stws_btn_srv_test" class="menu_button" type="button">后端测试连接</button>
-          <button id="stws_btn_srv_sync" class="menu_button" type="button">立即触发后端同步</button>
-        </div>
-      </div>
-      ` : ''}
-
-      <div class="stws-btn-row">
-        <button id="stws_btn_test" class="menu_button" type="button">测试连接</button>
-        <button id="stws_btn_preview" class="menu_button" type="button">预览变更</button>
-        <button id="stws_btn_sync_all" class="menu_button stws-btn-primary" type="button">全量/增量同步</button>
-        <button id="stws_btn_sync_cur" class="menu_button" type="button">同步当前聊天</button>
-      </div>
-
-      <div id="stws_progress_wrap" class="stws-progress-wrap" style="display:none;">
-        <div class="stws-progress-bar"><div id="stws_progress_fill" class="stws-progress-fill"></div></div>
-        <div id="stws_progress_text" class="stws-muted"></div>
-      </div>
-
-      <div id="stws_report" class="stws-report" style="display:none;"></div>
-
-      <div class="stws-row stws-between stws-footer">
-        <button id="stws_btn_logs" class="menu_button stws-btn-sm" type="button">查看日志</button>
-        <button id="stws_btn_clear_base" class="menu_button stws-btn-sm" type="button">清空本地基线</button>
-      </div>
-      <div id="stws_logs" class="stws-logs" style="display:none;"></div>
     </div>
   </div>
 </div>`;
@@ -342,9 +530,75 @@ export async function mountPanel(env) {
     const $ = (sel) => /** @type {HTMLElement | null} */ (document.querySelector(sel));
     const $val = (sel) => /** @type {HTMLInputElement | HTMLSelectElement} */ (document.querySelector(sel));
 
+    const switchTab = (tabId) => {
+        document.querySelectorAll('#st_webdav_sync_container .stws-tab-btn').forEach((btn) => {
+            btn.classList.toggle('active', btn.getAttribute('data-tab') === tabId);
+        });
+        document.querySelectorAll('#st_webdav_sync_container .stws-tab-pane').forEach((pane) => {
+            pane.classList.toggle('active', pane.getAttribute('data-pane') === tabId);
+        });
+    };
+
+    document.querySelectorAll('#st_webdav_sync_container .stws-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const tabId = btn.getAttribute('data-tab');
+            if (tabId) switchTab(tabId);
+        });
+    });
+
+    const syncProviderUi = (applyPresetDefaultUrl = false) => {
+        const providerId = $val('#stws_provider_id').value;
+        const preset = getPresetById(providerId);
+        const serverInput = /** @type {HTMLInputElement} */ ($('#stws_server_url'));
+        const hintEl = $('#stws_provider_hint');
+
+        if (!preset.editableUrl) {
+            serverInput.value = preset.serverUrl;
+            serverInput.readOnly = true;
+            serverInput.classList.add('stws-readonly');
+        } else {
+            serverInput.readOnly = false;
+            serverInput.classList.remove('stws-readonly');
+            if (applyPresetDefaultUrl) {
+                serverInput.value = preset.id === 'custom' ? (settings.customServerUrl || '') : preset.serverUrl;
+            }
+        }
+
+        if (hintEl) {
+            hintEl.textContent = `${preset.hint}（建议请求间隔：${preset.recommendedIntervalMs}ms）`;
+        }
+    };
+
+    const updateDerivedUrlPreview = () => {
+        const preset = getPresetById($val('#stws_provider_id').value);
+        const serverUrl = preset.editableUrl ? $val('#stws_server_url').value.trim() : preset.serverUrl;
+        const folder = $val('#stws_sync_folder').value;
+        const fullUrl = composeWebDavBaseUrl(serverUrl, folder);
+
+        const previewEl = $('#stws_final_url_preview');
+        if (previewEl) {
+            previewEl.textContent = fullUrl || '（请填写服务器地址）';
+        }
+        const summaryEl = $('#stws_dav_summary');
+        if (summaryEl) {
+            const effectiveProxy = resolveProxyMode(settings, env.isTauriTavern);
+            summaryEl.textContent = `目标：${fullUrl || '未配置'} ｜ 传输：${proxyModeLabel(effectiveProxy)}`;
+        }
+        return fullUrl;
+    };
+
     const saveFromInputs = () => {
         const ctx = getStContext();
-        settings.baseUrl = $val('#stws_base_url').value.trim();
+        const providerId = $val('#stws_provider_id').value;
+        const preset = getPresetById(providerId);
+        settings.providerId = preset.id;
+        if (preset.editableUrl) {
+            settings.customServerUrl = $val('#stws_server_url').value.trim();
+        }
+        settings.syncFolder = normalizeFolderName($val('#stws_sync_folder').value);
+        const serverUrl = preset.editableUrl ? settings.customServerUrl : preset.serverUrl;
+        settings.baseUrl = composeWebDavBaseUrl(serverUrl, settings.syncFolder);
+
         settings.username = $val('#stws_username').value.trim();
         const pwd = $val('#stws_password').value;
         settings.storePasswordLocalOnly = /** @type {HTMLInputElement} */ ($('#stws_pwd_local')).checked;
@@ -355,6 +609,7 @@ export async function mountPanel(env) {
             settings.password = pwd;
             saveLocalPassword('');
         }
+
         settings.proxyMode = $val('#stws_proxy_mode').value;
         settings.proxyUrl = $val('#stws_proxy_url').value.trim();
         settings.deviceId = $val('#stws_device_id').value.trim() || makeDefaultDeviceId(env.isTauriTavern);
@@ -371,13 +626,16 @@ export async function mountPanel(env) {
         const proxyRow = $('#stws_custom_proxy_row');
         if (proxyRow) proxyRow.style.display = settings.proxyMode === 'custom-proxy' ? '' : 'none';
 
+        updateDerivedUrlPreview();
         ctx.saveSettingsDebounced?.();
         resetFrontendTimer();
     };
 
-    const setStatus = (text) => {
+    const setStatus = (dotText, runtimeText = '') => {
         const dot = $('#stws_status_dot');
-        if (dot) dot.textContent = text;
+        if (dot) dot.textContent = dotText;
+        const rt = $('#stws_runtime_state');
+        if (rt && runtimeText) rt.textContent = runtimeText;
     };
 
     const setProgress = (visible, pct = 0, text = '') => {
@@ -387,6 +645,34 @@ export async function mountPanel(env) {
         if (wrap) wrap.style.display = visible ? '' : 'none';
         if (fill) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
         if (label) label.textContent = text;
+    };
+
+    const renderEnvVisibility = () => {
+        const badge = $('#stws_env_badge');
+        if (badge) {
+            badge.classList.remove('stws-badge-server', 'stws-badge-tauri', 'stws-badge-web');
+            if (env.isTauriTavern) {
+                badge.textContent = 'TauriTavern（前端 + /proxy 代理）';
+                badge.classList.add('stws-badge-tauri');
+            } else if (env.serverPlugin.available) {
+                badge.textContent = 'SillyTavern（已联动跨平台后端插件 ✓）';
+                badge.classList.add('stws-badge-server');
+            } else {
+                badge.textContent = 'SillyTavern（纯前端模式）';
+                badge.classList.add('stws-badge-web');
+            }
+        }
+
+        const showServer = env.serverPlugin.available;
+        const toggleDisplay = (sel, show) => {
+            const el = $(sel);
+            if (el) el.style.display = show ? '' : 'none';
+        };
+        toggleDisplay('#stws_btn_srv_sync', showServer);
+        toggleDisplay('#stws_btn_srv_test_status', showServer);
+        toggleDisplay('#stws_srv_strategy_box', showServer);
+        toggleDisplay('#stws_srv_offline_hint', !showServer);
+        toggleDisplay('#stws_btn_srv_save_dav', showServer);
     };
 
     const renderReport = (report, title = '') => {
@@ -416,6 +702,204 @@ export async function mountPanel(env) {
         el.style.display = '';
     };
 
+    const refreshLogs = async () => {
+        const el = $('#stws_logs');
+        if (!el) return;
+        /** @type {Array<{ ts: number, text: string }>} */
+        const combined = [];
+
+        if (env.serverPlugin.available) {
+            try {
+                const res = await fetch(`${SERVER_PLUGIN_BASE}/logs`, { headers: getJsonHeaders() });
+                if (res.ok) {
+                    const data = await res.json();
+                    for (const item of data.logs || []) {
+                        const rawTime = item.finishedAt || item.loggedAt || '';
+                        combined.push({
+                            ts: Date.parse(rawTime) || 0,
+                            text: `[后端] ${formatLocalTime(rawTime)} — ${item.summary || ''}`,
+                        });
+                    }
+                }
+            } catch {
+                // Ignore server log fetch failure.
+            }
+        }
+
+        const feLogs = await stateStore.getLogs();
+        for (const item of feLogs.slice(-20)) {
+            const rawTime = item.finishedAt || item.loggedAt || '';
+            combined.push({
+                ts: Date.parse(rawTime) || 0,
+                text: `[前端] ${formatLocalTime(rawTime)} — ${item.summary || ''}`,
+            });
+        }
+
+        combined.sort((a, b) => b.ts - a.ts);
+        const top = combined.slice(0, 30);
+        el.innerHTML = top.length > 0
+            ? top.map((l) => `<div>${escapeHtml(l.text)}</div>`).join('')
+            : '<div class="stws-muted">暂无同步日志</div>';
+    };
+
+    const refreshBackendStatus = async (reprobe = false) => {
+        const statusEl = $('#stws_backend_status');
+        if (reprobe) {
+            if (statusEl) statusEl.innerHTML = '<span class="stws-muted">正在检查后端插件...</span>';
+            const detected = await detectEnvironment();
+            env.isTauriTavern = detected.isTauriTavern;
+            env.serverPlugin = detected.serverPlugin;
+            renderEnvVisibility();
+            updateDerivedUrlPreview();
+        }
+
+        if (!env.serverPlugin.available) {
+            if (statusEl) {
+                statusEl.innerHTML = env.isTauriTavern
+                    ? '<span class="stws-muted">TauriTavern 原生环境无需 Node 后端插件，直接走内置 /proxy 代理运行。</span>'
+                    : '<span class="stws-muted">未检测到后端插件（当前为纯前端模式）。如需关闭网页定时同步，请开启 enableServerPlugins 并安装后端插件。</span>';
+            }
+            return;
+        }
+
+        try {
+            const [cfgRes, stRes] = await Promise.all([
+                fetch(`${SERVER_PLUGIN_BASE}/config`, { headers: getJsonHeaders() }),
+                fetch(`${SERVER_PLUGIN_BASE}/status`, { headers: getJsonHeaders() }),
+            ]);
+            const cfgData = cfgRes.ok ? await cfgRes.json() : {};
+            const stData = stRes.ok ? await stRes.json() : {};
+            const cfg = cfgData.config || {};
+            const info = env.serverPlugin.info || {};
+
+            const enabledEl = /** @type {HTMLInputElement | null} */ ($('#stws_srv_enabled'));
+            if (enabledEl) enabledEl.checked = Boolean(cfg.scheduleEnabled);
+            const timeEl = /** @type {HTMLInputElement | null} */ ($('#stws_srv_time'));
+            if (timeEl && cfg.scheduleTime) timeEl.value = cfg.scheduleTime;
+            const nextEl = $('#stws_srv_next');
+            const nextText = cfgData.nextRunAt ? `下次：${formatLocalTime(cfgData.nextRunAt)}` : '定时未启用';
+            if (nextEl) nextEl.textContent = nextText;
+
+            if (statusEl) {
+                const stateLabel = stData.running ? '同步运行中' : '在线空闲';
+                const schedLabel = cfg.scheduleEnabled ? `每日 ${escapeHtml(cfg.scheduleTime || '05:00')}（${escapeHtml(nextText)}）` : '未开启定时';
+                const lastLabel = stData.lastSyncAt ? formatLocalTime(stData.lastSyncAt) : '无';
+                const verLabel = info.version ? `v${escapeHtml(info.version)}` : '';
+                const platLabel = info.platform ? escapeHtml(info.platform) : '';
+                statusEl.innerHTML = `<div class="stws-ok">✓ 后端已连接 ${verLabel} ${platLabel ? `(${platLabel})` : ''} · ${stateLabel}</div>`
+                    + `<div class="stws-muted">定时任务：${schedLabel} ｜ 上次同步：${escapeHtml(lastLabel)}</div>`;
+            }
+        } catch (err) {
+            if (statusEl) {
+                statusEl.innerHTML = `<div class="stws-err">✗ 获取后端状态失败：${escapeHtml(err?.message || err)}</div>`;
+            }
+        }
+    };
+
+    const saveConfigToServerPlugin = async () => {
+        saveFromInputs();
+        const payload = {
+            baseUrl: settings.baseUrl,
+            username: settings.username,
+            password: getEffectivePassword(settings),
+            deviceId: settings.deviceId,
+            includeCharacters: settings.includeCharacters,
+            includeChats: settings.includeChats,
+            includeGroups: settings.includeGroups,
+            includeWorlds: settings.includeWorlds,
+            conflictStrategy: settings.conflictStrategy,
+            safeDelete: settings.safeDelete,
+            minIntervalMs: settings.minIntervalMs,
+            scheduleEnabled: /** @type {HTMLInputElement} */ ($('#stws_srv_enabled')).checked,
+            scheduleTime: $val('#stws_srv_time').value || '05:00',
+        };
+        const res = await fetch(`${SERVER_PLUGIN_BASE}/config`, {
+            method: 'POST',
+            headers: getJsonHeaders(),
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+            await refreshBackendStatus(false);
+            globalThis.toastr?.success('后端插件配置已保存并更新定时任务。', 'WebDAV Sync');
+        } else {
+            globalThis.toastr?.error(data.error || '保存后端配置失败。', 'WebDAV Sync');
+        }
+    };
+
+    const runConnectionTest = async (useServer = false) => {
+        saveFromInputs();
+        const statusEl = $('#stws_dav_status');
+        const feedbackEl = $('#stws_dav_test_feedback');
+        if (!settings.baseUrl) {
+            const msg = '请先选择 WebDAV 服务商并填写有效的服务器地址。';
+            if (statusEl) statusEl.innerHTML = `<div class="stws-warn">${escapeHtml(msg)}</div>`;
+            if (feedbackEl) {
+                feedbackEl.innerHTML = `<div class="stws-warn">${escapeHtml(msg)}</div>`;
+                feedbackEl.style.display = '';
+            }
+            return;
+        }
+
+        const label = useServer ? '后端直连测试中...' : '前端测试连接中...';
+        setStatus('测试中...', label);
+        if (statusEl) statusEl.innerHTML = `<span class="stws-muted">${label}（MKCOL / PUT / GET / DELETE）</span>`;
+        if (feedbackEl) {
+            feedbackEl.innerHTML = `<div class="stws-muted">${label}（MKCOL / PUT / GET / DELETE）</div>`;
+            feedbackEl.style.display = '';
+        }
+
+        let res;
+        if (useServer) {
+            try {
+                const httpRes = await fetch(`${SERVER_PLUGIN_BASE}/test`, {
+                    method: 'POST',
+                    headers: getJsonHeaders(),
+                    body: JSON.stringify({
+                        baseUrl: settings.baseUrl,
+                        username: settings.username,
+                        password: getEffectivePassword(settings),
+                    }),
+                });
+                res = await httpRes.json();
+            } catch (err) {
+                res = { ok: false, error: err?.message || String(err) };
+            }
+        } else {
+            const client = buildWebDavClient(settings, env.isTauriTavern);
+            res = await client.testConnection();
+        }
+
+        const nowLabel = new Date().toLocaleTimeString();
+        const html = res.ok
+            ? `<div class="stws-ok">✓ ${useServer ? '后端直连' : '连接'}成功（${nowLabel}）· 耗时 ${res.latencyMs}ms · MKCOL：${res.mkcolSupported ? '支持' : '不支持（自动降级）'}</div>`
+            : `<div class="stws-err">✗ ${useServer ? '后端' : ''}连接失败（${nowLabel}）：${escapeHtml(res.error || '未知错误')}</div>${res.suggestion ? `<div class="stws-warn">${escapeHtml(res.suggestion)}</div>` : ''}`;
+
+        if (statusEl) statusEl.innerHTML = html;
+        if (feedbackEl) {
+            feedbackEl.innerHTML = html;
+            feedbackEl.style.display = '';
+        }
+        setStatus(res.ok ? '连接正常' : '连接失败', res.ok ? 'WebDAV 连接正常' : 'WebDAV 连接异常');
+    };
+
+    const runCheckUpdate = async () => {
+        const el = $('#stws_update_status');
+        if (el) el.innerHTML = '<span class="stws-muted">正在检查 GitHub 最新版本...</span>';
+        const res = await fetchRemoteManifestVersion();
+        if (!el) return;
+        if (!res.ok) {
+            el.innerHTML = `<div class="stws-warn">检查更新失败：${escapeHtml(res.error || '网络不可达')}（可点击右上角 GitHub 查看）</div>`;
+            return;
+        }
+        const cmp = compareSemver(EXTENSION_VERSION, res.remoteVersion || '0.0.0');
+        if (cmp < 0) {
+            el.innerHTML = `<div class="stws-warn">发现新版本：v${escapeHtml(res.remoteVersion)}（当前 v${escapeHtml(EXTENSION_VERSION)}）。请在酒馆「扩展」面板点击更新扩展。</div>`;
+        } else {
+            el.innerHTML = `<div class="stws-ok">✓ 已是最新版本（当前 v${escapeHtml(EXTENSION_VERSION)}，远端 v${escapeHtml(res.remoteVersion)}）</div>`;
+        }
+    };
+
     const runFrontendSync = async ({ dryRun = false, filterKeys = null, pullOnly = false } = {}) => {
         if (isRunning) {
             globalThis.toastr?.warning('同步正在进行中，请稍候。', 'WebDAV Sync');
@@ -423,12 +907,13 @@ export async function mountPanel(env) {
         }
         saveFromInputs();
         if (!settings.baseUrl) {
-            globalThis.toastr?.error('请先填写 WebDAV 目录地址。', 'WebDAV Sync');
+            globalThis.toastr?.error('请先在「WebDAV 设置」页填写有效的地址。', 'WebDAV Sync');
+            switchTab('webdav');
             return;
         }
 
         isRunning = true;
-        setStatus(dryRun ? '预览中...' : '同步中...');
+        setStatus(dryRun ? '预览中...' : '同步中...', dryRun ? '正在计算变更预览...' : '正在执行同步...');
         setProgress(true, 10, '正在连接 WebDAV...');
         try {
             const webdav = buildWebDavClient(settings, env.isTauriTavern);
@@ -459,13 +944,24 @@ export async function mountPanel(env) {
                 }
             }
             renderReport(report, dryRun ? '变更预览' : (report.partial ? '部分同步完成（已保存断点）' : '同步完成'));
-            setStatus(report.errors.length > 0 ? '有错误' : '完成');
+            setStatus(report.errors.length > 0 ? '有错误' : '完成', `上次操作：${new Date().toLocaleTimeString()}`);
             if (!dryRun && !report.errors.length && !pullOnly) {
                 globalThis.toastr?.success(formatReportSummary(report), 'WebDAV Sync');
             }
+            if (!dryRun) await refreshLogs();
         } catch (err) {
-            setStatus('失败');
-            renderReport({ errors: [{ message: err?.message || String(err) }], dryRun: false, uploadedCount: 0, downloadedCount: 0, conflictCount: 0, uploadedRawBytes: 0, uploadedGzBytes: 0, downloadedRawBytes: 0, downloadedGzBytes: 0 }, '同步失败');
+            setStatus('失败', '最近一次同步失败');
+            renderReport({
+                errors: [{ message: err?.message || String(err) }],
+                dryRun: false,
+                uploadedCount: 0,
+                downloadedCount: 0,
+                conflictCount: 0,
+                uploadedRawBytes: 0,
+                uploadedGzBytes: 0,
+                downloadedRawBytes: 0,
+                downloadedGzBytes: 0,
+            }, '同步失败');
             globalThis.toastr?.error(err?.message || String(err), 'WebDAV Sync');
         } finally {
             isRunning = false;
@@ -486,9 +982,19 @@ export async function mountPanel(env) {
         }
     };
 
+    // Provider preset change handler
+    $('#stws_provider_id')?.addEventListener('change', () => {
+        syncProviderUi(true);
+        saveFromInputs();
+    });
+
+    // Live URL preview on typing server URL or sync folder
+    $('#stws_server_url')?.addEventListener('input', updateDerivedUrlPreview);
+    $('#stws_sync_folder')?.addEventListener('input', updateDerivedUrlPreview);
+
     // Bind input change auto-save
     const inputSelectors = [
-        '#stws_base_url', '#stws_username', '#stws_password', '#stws_pwd_local',
+        '#stws_server_url', '#stws_sync_folder', '#stws_username', '#stws_password', '#stws_pwd_local',
         '#stws_proxy_mode', '#stws_proxy_url', '#stws_device_id',
         '#stws_inc_chars', '#stws_inc_chats', '#stws_inc_groups', '#stws_inc_worlds',
         '#stws_conflict', '#stws_interval_ms', '#stws_safe_delete',
@@ -498,27 +1004,7 @@ export async function mountPanel(env) {
         $(sel)?.addEventListener('change', saveFromInputs);
     }
 
-    $('#stws_btn_test')?.addEventListener('click', async () => {
-        saveFromInputs();
-        setStatus('测试中...');
-        const el = $('#stws_report');
-        if (el) {
-            el.innerHTML = '<div>正在探测 WebDAV（MKCOL / PUT / GET / DELETE）...</div>';
-            el.style.display = '';
-        }
-        const client = buildWebDavClient(settings, env.isTauriTavern);
-        const res = await client.testConnection();
-        if (el) {
-            if (res.ok) {
-                el.innerHTML = `<div class="stws-ok">✓ 连接成功！耗时 ${res.latencyMs}ms，MKCOL 支持：${res.mkcolSupported ? '是' : '否（将自动降级）'}</div>`;
-                setStatus('连接正常');
-            } else {
-                el.innerHTML = `<div class="stws-err">✗ 连接失败：${escapeHtml(res.error)}</div>${res.suggestion ? `<div class="stws-warn">${escapeHtml(res.suggestion)}</div>` : ''}`;
-                setStatus('连接失败');
-            }
-        }
-    });
-
+    // Tab 1 buttons
     $('#stws_btn_preview')?.addEventListener('click', () => runFrontendSync({ dryRun: true }));
     $('#stws_btn_sync_all')?.addEventListener('click', () => runFrontendSync({ dryRun: false }));
     $('#stws_btn_sync_cur')?.addEventListener('click', () => {
@@ -529,137 +1015,50 @@ export async function mountPanel(env) {
         }
         runFrontendSync({ dryRun: false, filterKeys: [activeKey] });
     });
+    $('#stws_btn_srv_sync')?.addEventListener('click', async () => {
+        setStatus('后端同步中...', '后端同步运行中...');
+        const res = await fetch(`${SERVER_PLUGIN_BASE}/sync`, {
+            method: 'POST',
+            headers: getJsonHeaders(),
+            body: JSON.stringify({ dryRun: false }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.report) {
+            renderReport(data.report, '后端同步结果');
+            setStatus('后端完成', `上次后端同步：${new Date().toLocaleTimeString()}`);
+            if (data.report.updatedLocalKeys?.length > 0) {
+                await refreshUiAfterSync(data.report.updatedLocalKeys);
+            }
+            await refreshBackendStatus(false);
+            await refreshLogs();
+        } else {
+            setStatus('后端失败', '后端同步失败');
+            globalThis.toastr?.error(data.error || '后端同步失败。', 'WebDAV Sync');
+        }
+    });
 
+    $('#stws_btn_check_backend')?.addEventListener('click', () => refreshBackendStatus(true));
+    $('#stws_btn_check_update')?.addEventListener('click', runCheckUpdate);
+    $('#stws_btn_test_status')?.addEventListener('click', () => runConnectionTest(false));
+    $('#stws_btn_srv_test_status')?.addEventListener('click', () => runConnectionTest(true));
+    $('#stws_btn_refresh_logs')?.addEventListener('click', refreshLogs);
     $('#stws_btn_clear_base')?.addEventListener('click', async () => {
         await stateStore.clearBaselines();
         globalThis.toastr?.info('已清空本地基线缓存，下次同步将重新比对所有文件。', 'WebDAV Sync');
     });
 
-    $('#stws_btn_logs')?.addEventListener('click', async () => {
-        const el = $('#stws_logs');
-        if (!el) return;
-        if (el.style.display !== 'none') {
-            el.style.display = 'none';
-            return;
-        }
-        const logs = [];
-        if (env.serverPlugin.available) {
-            try {
-                const res = await fetch(`${SERVER_PLUGIN_BASE}/logs`, { headers: getJsonHeaders() });
-                if (res.ok) {
-                    const data = await res.json();
-                    for (const item of data.logs || []) {
-                        logs.push(`[后端] ${item.finishedAt || item.loggedAt} — ${item.summary || ''}`);
-                    }
-                }
-            } catch {
-                // Ignore server log fetch failure.
-            }
-        }
-        const feLogs = await stateStore.getLogs();
-        for (const item of feLogs.slice(-15).reverse()) {
-            logs.push(`[前端] ${item.finishedAt || item.loggedAt} — ${item.summary || ''}`);
-        }
-        el.innerHTML = logs.length > 0
-            ? logs.map((l) => `<div>${escapeHtml(l)}</div>`).join('')
-            : '<div class="stws-muted">暂无同步日志</div>';
-        el.style.display = '';
-    });
+    // Tab 2 & Tab 3 backend save & test buttons
+    $('#stws_btn_srv_save')?.addEventListener('click', saveConfigToServerPlugin);
+    $('#stws_btn_srv_save_dav')?.addEventListener('click', saveConfigToServerPlugin);
+    $('#stws_btn_test')?.addEventListener('click', () => runConnectionTest(false));
 
-    // Server Plugin panel bindings (when available)
-    if (env.serverPlugin.available) {
-        const loadServerConfig = async () => {
-            try {
-                const res = await fetch(`${SERVER_PLUGIN_BASE}/config`, { headers: getJsonHeaders() });
-                if (!res.ok) return;
-                const data = await res.json();
-                const cfg = data.config || {};
-                const nextEl = $('#stws_srv_next');
-                if (nextEl) {
-                    nextEl.textContent = data.nextRunAt ? `下次：${new Date(data.nextRunAt).toLocaleString()}` : '定时未启用';
-                }
-                const enabledEl = /** @type {HTMLInputElement | null} */ ($('#stws_srv_enabled'));
-                if (enabledEl) enabledEl.checked = Boolean(cfg.scheduleEnabled);
-                const timeEl = /** @type {HTMLInputElement | null} */ ($('#stws_srv_time'));
-                if (timeEl && cfg.scheduleTime) timeEl.value = cfg.scheduleTime;
-            } catch {
-                // Ignore initial fetch failure.
-            }
-        };
-
-        await loadServerConfig();
-
-        $('#stws_btn_srv_save')?.addEventListener('click', async () => {
-            saveFromInputs();
-            const payload = {
-                baseUrl: settings.baseUrl,
-                username: settings.username,
-                password: getEffectivePassword(settings),
-                deviceId: settings.deviceId,
-                includeCharacters: settings.includeCharacters,
-                includeChats: settings.includeChats,
-                includeGroups: settings.includeGroups,
-                includeWorlds: settings.includeWorlds,
-                conflictStrategy: settings.conflictStrategy,
-                safeDelete: settings.safeDelete,
-                minIntervalMs: settings.minIntervalMs,
-                scheduleEnabled: /** @type {HTMLInputElement} */ ($('#stws_srv_enabled')).checked,
-                scheduleTime: $val('#stws_srv_time').value || '05:00',
-            };
-            const res = await fetch(`${SERVER_PLUGIN_BASE}/config`, {
-                method: 'POST',
-                headers: getJsonHeaders(),
-                body: JSON.stringify(payload),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (res.ok && data.ok) {
-                const nextEl = $('#stws_srv_next');
-                if (nextEl) {
-                    nextEl.textContent = data.nextRunAt ? `下次：${new Date(data.nextRunAt).toLocaleString()}` : '定时未启用';
-                }
-                globalThis.toastr?.success('后端插件配置已保存并更新定时任务。', 'WebDAV Sync');
-            } else {
-                globalThis.toastr?.error(data.error || '保存后端配置失败。', 'WebDAV Sync');
-            }
-        });
-
-        $('#stws_btn_srv_test')?.addEventListener('click', async () => {
-            const res = await fetch(`${SERVER_PLUGIN_BASE}/test`, {
-                method: 'POST',
-                headers: getJsonHeaders(),
-                body: JSON.stringify({}),
-            });
-            const data = await res.json().catch(() => ({}));
-            const el = $('#stws_report');
-            if (el) {
-                el.innerHTML = data.ok
-                    ? `<div class="stws-ok">✓ 后端直连成功！耗时 ${data.latencyMs}ms</div>`
-                    : `<div class="stws-err">✗ 后端连接失败：${escapeHtml(data.error || '未知错误')}</div>${data.suggestion ? `<div class="stws-warn">${escapeHtml(data.suggestion)}</div>` : ''}`;
-                el.style.display = '';
-            }
-        });
-
-        $('#stws_btn_srv_sync')?.addEventListener('click', async () => {
-            setStatus('后端同步中...');
-            const res = await fetch(`${SERVER_PLUGIN_BASE}/sync`, {
-                method: 'POST',
-                headers: getJsonHeaders(),
-                body: JSON.stringify({ dryRun: false }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (res.ok && data.report) {
-                renderReport(data.report, '后端同步结果');
-                setStatus('后端完成');
-                if (data.report.updatedLocalKeys?.length > 0) {
-                    await refreshUiAfterSync(data.report.updatedLocalKeys);
-                }
-            } else {
-                setStatus('后端失败');
-                globalThis.toastr?.error(data.error || '后端同步失败。', 'WebDAV Sync');
-            }
-        });
-    }
-
+    // Initial UI hydrate
+    syncProviderUi(false);
+    renderEnvVisibility();
+    updateDerivedUrlPreview();
+    await refreshBackendStatus(false);
+    await refreshLogs();
     resetFrontendTimer();
+
     return { runFrontendSync };
 }

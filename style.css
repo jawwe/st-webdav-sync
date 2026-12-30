@@ -11,6 +11,10 @@
     gap: 8px;
 }
 
+.stws-gap-sm {
+    gap: 6px;
+}
+
 .stws-between {
     justify-content: space-between;
 }
@@ -43,6 +47,51 @@
     opacity: 0.85;
 }
 
+/* 3-Tab navigation */
+.stws-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.stws-tab-btn {
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.72;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.stws-tab-btn:hover {
+    opacity: 0.95;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.stws-tab-btn.active {
+    opacity: 1;
+    background: rgba(59, 130, 246, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.45);
+}
+
+.stws-tab-pane {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.stws-tab-pane.active {
+    display: flex;
+}
+
 .stws-group {
     display: flex;
     flex-direction: column;
@@ -56,6 +105,36 @@
 .stws-server-box {
     border-color: rgba(46, 160, 67, 0.35);
     background: rgba(46, 160, 67, 0.08);
+}
+
+.stws-check-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.stws-check-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+}
+
+.stws-check-body {
+    font-size: 12px;
+    line-height: 1.45;
+    word-break: break-all;
+}
+
+.stws-link {
+    font-size: 11px;
+    text-decoration: underline;
+    opacity: 0.85;
 }
 
 .stws-grid-2 {
@@ -84,6 +163,31 @@
     cursor: pointer;
 }
 
+.stws-hint {
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.4;
+    opacity: 0.78;
+}
+
+.stws-url-preview {
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.24);
+    font-size: 11px;
+    word-break: break-all;
+}
+
+.stws-url-preview code {
+    font-family: monospace;
+    color: #93c5fd;
+}
+
+.stws-readonly {
+    opacity: 0.75;
+    cursor: not-allowed;
+}
+
 .stws-btn-row {
     display: flex;
     flex-wrap: wrap;
@@ -95,8 +199,9 @@
 }
 
 .stws-btn-sm {
-    font-size: 12px;
-    padding: 3px 8px;
+    font-size: 11px;
+    padding: 2px 8px;
+    width: auto;
 }
 
 .stws-progress-wrap {
@@ -161,7 +266,7 @@
 }
 
 .stws-logs {
-    max-height: 150px;
+    max-height: 170px;
     overflow-y: auto;
     padding: 6px 8px;
     border-radius: 6px;
