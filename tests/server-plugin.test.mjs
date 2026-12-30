@@ -1,0 +1,116 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { FileStateStore, FsLocalAdapter, writeFileAtomic } from '../server-plugin/fs-adapter.mjs';
+import { computeNextRun, parseTimeOfDay } from '../server-plugin/scheduler.mjs';
+import { SyncEngine } from '../core/sync-engine.js';
+import { WebDavClient } from '../core/webdav.js';
+import { ENTITY_TYPES, canonicalizeJson, makeLogicalKey, serializeJsonl } from '../core/protocol.js';
+
+function createMemoryDav() {
+    const files = new Map();
+    const fetchImpl = async (url, init = {}) => {
+        const method = init.method || 'GET';
+        const rel = decodeURIComponent(new URL(String(url)).pathname.replace(/^\/st-sync\//, ''));
+        if (method === 'MKCOL') return new Response('', { status: 201 });
+        if (method === 'GET') {
+            return files.has(rel) ? new Response(files.get(rel), { status: 200 }) : new Response('', { status: 404 });
+        }
+        if (method === 'PUT') {
+            const bytes = init.body instanceof Uint8Array
+                ? new Uint8Array(init.body)
+                : new Uint8Array(await new Response(init.body).arrayBuffer());
+            files.set(rel, bytes);
+            return new Response('', { status: 201 });
+        }
+        if (method === 'DELETE') {
+            files.delete(rel);
+            return new Response('', { status: 204 });
+        }
+        return new Response('', { status: 405 });
+    };
+    return () => new WebDavClient({
+        baseUrl: 'https://dav.mock.local/st-sync/',
+        minIntervalMs: 0,
+        fetchImpl,
+    });
+}
+
+test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and worlds', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stsync-fs-test-'));
+    try {
+        const userA = path.join(tmpRoot, 'userA');
+        const userB = path.join(tmpRoot, 'userB');
+
+        // Seed userA
+        await writeFileAtomic(path.join(userA, 'characters', 'Alice.png'), 'fake-png');
+        await writeFileAtomic(path.join(userB, 'characters', 'Alice.png'), 'fake-png');
+
+        const soloContent = serializeJsonl([
+            { user_name: 'User', character_name: 'Alice', chat_metadata: { world_info: 'Lore1' } },
+            { name: 'Alice', is_user: false, mes: 'Hi from disk!' },
+        ]);
+        const groupContent = canonicalizeJson({ id: 'g1', name: 'Party', members: ['Alice.png'], chats: ['gc1'] });
+        const groupChatContent = serializeJsonl([
+            { user_name: 'User', chat_metadata: {} },
+            { name: 'Alice', is_user: false, mes: 'Group hello!' },
+        ]);
+        const worldContent = canonicalizeJson({ entries: { '0': { uid: 0, key: ['a'], content: 'World entry' } } });
+
+        await writeFileAtomic(path.join(userA, 'chats', 'Alice', 'session1.jsonl'), soloContent);
+        await writeFileAtomic(path.join(userA, 'groups', 'g1.json'), groupContent);
+        await writeFileAtomic(path.join(userA, 'group chats', 'gc1.jsonl'), groupChatContent);
+        await writeFileAtomic(path.join(userA, 'worlds', 'Lore1.json'), worldContent);
+
+        const makeDav = createMemoryDav();
+        const storeA = new FileStateStore(path.join(tmpRoot, 'stateA.json'));
+        const storeB = new FileStateStore(path.join(tmpRoot, 'stateB.json'));
+        const adapterA = new FsLocalAdapter(userA);
+        const adapterB = new FsLocalAdapter(userB);
+
+        const engineA = new SyncEngine({ webdav: makeDav(), localAdapter: adapterA, stateStore: storeA, options: { deviceId: 'srv-A' } });
+        const engineB = new SyncEngine({ webdav: makeDav(), localAdapter: adapterB, stateStore: storeB, options: { deviceId: 'srv-B' } });
+
+        const rA = await engineA.sync();
+        assert.equal(rA.uploadedCount, 4);
+        assert.equal(rA.errors.length, 0);
+
+        // Second run on A uses quickSig and uploads nothing
+        const rA2 = await engineA.sync();
+        assert.equal(rA2.uploadedCount, 0);
+
+        // B pulls all 4 items atomically onto disk
+        const rB = await engineB.sync();
+        assert.equal(rB.downloadedCount, 4);
+        assert.equal(await fs.readFile(path.join(userB, 'chats', 'Alice', 'session1.jsonl'), 'utf8'), soloContent);
+        assert.equal(await fs.readFile(path.join(userB, 'groups', 'g1.json'), 'utf8'), groupContent);
+        assert.equal(await fs.readFile(path.join(userB, 'group chats', 'gc1.jsonl'), 'utf8'), groupChatContent);
+        assert.equal(await fs.readFile(path.join(userB, 'worlds', 'Lore1.json'), 'utf8'), worldContent);
+
+        // Verify persisted key exists in logs
+        const logsB = await storeB.getLogs();
+        assert.equal(logsB.length, 1);
+        assert.ok(logsB[0].updatedLocalKeys.includes(makeLogicalKey(ENTITY_TYPES.CHAT, { characterDir: 'Alice', chatName: 'session1' })));
+    } finally {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('scheduler computes next daily HH:mm properly', () => {
+    assert.deepEqual(parseTimeOfDay('05:30'), { hour: 5, minute: 30 });
+    assert.deepEqual(parseTimeOfDay('invalid'), { hour: 5, minute: 0 });
+
+    const morning = new Date(2026, 11, 30, 4, 0, 0);
+    const nextSameDay = computeNextRun('05:00', morning);
+    assert.equal(nextSameDay.getDate(), 30);
+    assert.equal(nextSameDay.getHours(), 5);
+    assert.equal(nextSameDay.getMinutes(), 0);
+
+    const evening = new Date(2026, 11, 30, 20, 0, 0);
+    const nextTomorrow = computeNextRun('05:00', evening);
+    assert.equal(nextTomorrow.getDate(), 31);
+    assert.equal(nextTomorrow.getHours(), 5);
+    assert.equal(nextTomorrow.getMinutes(), 0);
+});
