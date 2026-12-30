@@ -321,9 +321,12 @@ export async function mountPanel(initialEnv) {
           <div class="stws-check-item">
             <div class="stws-check-head">
               <b>后端运行状态</b>
-              <button id="stws_btn_check_backend" class="menu_button stws-btn-sm" type="button">检查后端</button>
+              <span class="stws-row stws-gap-sm">
+                <span id="stws_backend_install_tag" class="stws-install-tag stws-muted">检测中</span>
+                <button id="stws_btn_check_backend" class="menu_button stws-btn-sm" type="button">检查后端</button>
+              </span>
             </div>
-            <div id="stws_backend_status" class="stws-check-body stws-muted">检测中...</div>
+            <div id="stws_backend_status" class="stws-check-body stws-muted" style="display:none;"></div>
           </div>
 
           <div class="stws-check-item">
@@ -742,10 +745,30 @@ export async function mountPanel(initialEnv) {
             : '<div class="stws-muted">暂无同步日志</div>';
     };
 
-    const refreshBackendStatus = async (reprobe = false) => {
+    const renderBackendInstallTag = () => {
+        const tagEl = $('#stws_backend_install_tag');
+        if (!tagEl) return;
+        tagEl.classList.remove('stws-ok', 'stws-tag-tauri', 'stws-muted');
+        if (env.isTauriTavern) {
+            tagEl.textContent = 'TT无需安装';
+            tagEl.classList.add('stws-tag-tauri');
+        } else if (env.serverPlugin.available) {
+            tagEl.textContent = '已安装';
+            tagEl.classList.add('stws-ok');
+        } else {
+            tagEl.textContent = '未安装';
+            tagEl.classList.add('stws-muted');
+        }
+    };
+
+    const refreshBackendStatus = async (reprobe = false, showDetails = false) => {
         const statusEl = $('#stws_backend_status');
+        const shouldDisplay = Boolean(showDetails || (statusEl && statusEl.style.display !== 'none'));
         if (reprobe) {
-            if (statusEl) statusEl.innerHTML = '<span class="stws-muted">正在检查后端插件...</span>';
+            if (statusEl && shouldDisplay) {
+                statusEl.style.display = '';
+                statusEl.innerHTML = '<span class="stws-muted">正在检查后端插件...</span>';
+            }
             const detected = await detectEnvironment();
             env.isTauriTavern = detected.isTauriTavern;
             env.serverPlugin = detected.serverPlugin;
@@ -753,8 +776,11 @@ export async function mountPanel(initialEnv) {
             updateDerivedUrlPreview();
         }
 
+        renderBackendInstallTag();
+
         if (!env.serverPlugin.available) {
-            if (statusEl) {
+            if (statusEl && shouldDisplay) {
+                statusEl.style.display = '';
                 statusEl.innerHTML = env.isTauriTavern
                     ? '<span class="stws-muted">TauriTavern 原生环境无需 Node 后端插件，直接走内置 /proxy 代理运行。</span>'
                     : '<span class="stws-muted">未检测到后端插件（当前为纯前端模式）。如需关闭网页定时同步，请开启 enableServerPlugins 并安装后端插件。</span>';
@@ -780,7 +806,8 @@ export async function mountPanel(initialEnv) {
             const nextText = cfgData.nextRunAt ? `下次：${formatLocalTime(cfgData.nextRunAt)}` : '定时未启用';
             if (nextEl) nextEl.textContent = nextText;
 
-            if (statusEl) {
+            if (statusEl && shouldDisplay) {
+                statusEl.style.display = '';
                 const stateLabel = stData.running ? '同步运行中' : '在线空闲';
                 const schedLabel = cfg.scheduleEnabled ? `每日 ${escapeHtml(cfg.scheduleTime || '05:00')}（${escapeHtml(nextText)}）` : '未开启定时';
                 const lastLabel = stData.lastSyncAt ? formatLocalTime(stData.lastSyncAt) : '无';
@@ -790,7 +817,8 @@ export async function mountPanel(initialEnv) {
                     + `<div class="stws-muted">定时任务：${schedLabel} ｜ 上次同步：${escapeHtml(lastLabel)}</div>`;
             }
         } catch (err) {
-            if (statusEl) {
+            if (statusEl && shouldDisplay) {
+                statusEl.style.display = '';
                 statusEl.innerHTML = `<div class="stws-err">✗ 获取后端状态失败：${escapeHtml(err?.message || err)}</div>`;
             }
         }
@@ -820,7 +848,7 @@ export async function mountPanel(initialEnv) {
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.ok) {
-            await refreshBackendStatus(false);
+            await refreshBackendStatus(false, false);
             globalThis.toastr?.success('后端插件配置已保存并更新定时任务。', 'WebDAV Sync');
         } else {
             globalThis.toastr?.error(data.error || '保存后端配置失败。', 'WebDAV Sync');
@@ -1029,7 +1057,7 @@ export async function mountPanel(initialEnv) {
             if (data.report.updatedLocalKeys?.length > 0) {
                 await refreshUiAfterSync(data.report.updatedLocalKeys);
             }
-            await refreshBackendStatus(false);
+            await refreshBackendStatus(false, false);
             await refreshLogs();
         } else {
             setStatus('后端失败', '后端同步失败');
@@ -1037,7 +1065,7 @@ export async function mountPanel(initialEnv) {
         }
     });
 
-    $('#stws_btn_check_backend')?.addEventListener('click', () => refreshBackendStatus(true));
+    $('#stws_btn_check_backend')?.addEventListener('click', () => refreshBackendStatus(true, true));
     $('#stws_btn_check_update')?.addEventListener('click', runCheckUpdate);
     $('#stws_btn_test_status')?.addEventListener('click', () => runConnectionTest(false));
     $('#stws_btn_srv_test_status')?.addEventListener('click', () => runConnectionTest(true));
@@ -1056,7 +1084,7 @@ export async function mountPanel(initialEnv) {
     syncProviderUi(false);
     renderEnvVisibility();
     updateDerivedUrlPreview();
-    await refreshBackendStatus(false);
+    await refreshBackendStatus(false, false);
     await refreshLogs();
     resetFrontendTimer();
 

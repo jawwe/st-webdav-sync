@@ -137,6 +137,15 @@
     opacity: 0.85;
 }
 
+.stws-install-tag {
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.stws-tag-tauri {
+    color: #93c5fd;
+}
+
 .stws-grid-2 {
     display: grid;
     grid-template-columns: 1fr 1fr;
