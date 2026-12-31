@@ -22,6 +22,12 @@ async function main() {
         process.exit(1);
     }
 
+    const targetDir = await install(stRoot);
+    console.info(`✓ Installed st-webdav-sync Server Plugin to: ${targetDir}`);
+    console.info('Set enableServerPlugins: true in config.yaml, then restart SillyTavern.');
+}
+
+export async function install(stRoot) {
     const targetDir = path.resolve(stRoot, 'plugins', 'st-webdav-sync');
     const targetCore = path.join(targetDir, 'core');
     const targetServer = path.join(targetDir, 'server-plugin');
@@ -37,7 +43,7 @@ async function main() {
         filter: (src) => {
             const rel = path.relative(path.join(repoRoot, 'server-plugin'), src);
             if (!rel) return true;
-            return rel.endsWith('.mjs') && rel !== 'bootstrap.mjs' && rel !== 'install.mjs';
+            return ['index.mjs', 'fs-adapter.mjs', 'scheduler.mjs'].includes(rel);
         },
     });
 
@@ -45,14 +51,12 @@ async function main() {
     await fs.writeFile(path.join(targetDir, 'version.txt'), version, 'utf8');
     await fs.copyFile(path.join(repoRoot, 'server-plugin', 'bootstrap.mjs'), path.join(targetDir, 'index.mjs'));
 
-    console.info(`✓ Installed st-webdav-sync Server Plugin to: ${targetDir}`);
-    console.info('Next steps:');
-    console.info('  1. Set `enableServerPlugins: true` in SillyTavern config.yaml');
-    console.info('  2. Restart SillyTavern');
-    console.info('  3. Open the WebDAV Chat Sync panel in the UI to configure & enable daily schedule (e.g. 05:00).');
+    return targetDir;
 }
 
-main().catch((err) => {
-    console.error('Install failed:', err);
-    process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    main().catch(err => {
+        console.error('Install failed:', err.message);
+        process.exitCode = 1;
+    });
+}

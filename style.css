@@ -401,3 +401,8 @@ dialog.stws-review {
 .stws-cleanup [data-apply]:not(:disabled) { background: #953c36; }
 .stws-cleanup .stws-review-detail { opacity: .8; }
 .stws-cleanup input[hidden] { display: none; }
+
+#stws_ssh_install { margin-top: 8px; font-size: 13px; line-height: 1.5; }
+#stws_ssh_install summary { cursor: pointer; font-weight: 600; }
+#stws_ssh_install textarea { width: 100%; font: 12px/1.45 monospace; resize: vertical; overflow-wrap: anywhere; }
+#stws_ssh_install button { width: auto; }

@@ -2,10 +2,15 @@ import { EXTENSION_VERSION } from '../core/presets.js';
 import { SERVER_PLUGIN_BASE, getJsonHeaders, getStContext } from './st-adapter.js';
 
 const valid = version => typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version);
+let waitingUntil = 0;
+
+export function expectBackendInstall() {
+    waitingUntil = Date.now() + 10 * 60_000;
+}
 
 export function reloadTarget(frontend, backend, initialBackend) {
     if (!valid(frontend) || (initialBackend && !valid(backend))) return '';
-    if (frontend === EXTENSION_VERSION && (!initialBackend || backend === initialBackend)) return '';
+    if (frontend === EXTENSION_VERSION && (!valid(backend) || backend === initialBackend)) return '';
     return [EXTENSION_VERSION, initialBackend, frontend, backend].join(':');
 }
 
@@ -37,9 +42,9 @@ export function watchVersions(initialBackend, panelBusy) {
             };
             const [manifest, health] = await Promise.all([
                 read(new URL('../manifest.json', import.meta.url)),
-                initialBackend ? read(`${SERVER_PLUGIN_BASE}/health`, getJsonHeaders()) : null,
+                initialBackend || waitingUntil > Date.now() ? read(`${SERVER_PLUGIN_BASE}/health`, getJsonHeaders()) : null,
             ]);
-            if (initialBackend && (!health?.ok || health.running)) return;
+            if ((initialBackend || health) && (!health?.ok || health.running)) return;
             const target = reloadTarget(manifest.version, health?.version, initialBackend);
             if (!target || sessionStorage.getItem(key) === target || panelBusy() || busy()) return;
             globalThis.toastr?.info('WebDAV 同步插件已更新，3 秒后刷新酒馆。', 'WebDAV Sync');
@@ -54,10 +59,14 @@ export function watchVersions(initialBackend, panelBusy) {
             checking = false;
         }
     };
+    const installInterval = setInterval(() => {
+        if (Date.now() < waitingUntil) check();
+    }, 10000);
     const interval = setInterval(check, 60000);
     document.addEventListener('visibilitychange', check);
     return () => {
         stopped = true;
+        clearInterval(installInterval);
         clearInterval(interval);
         document.removeEventListener('visibilitychange', check);
     };

@@ -101,6 +101,7 @@ test('refresh only on an installed version change, including frontend-only insta
     assert.equal(reloadTarget(next, undefined, EXTENSION_VERSION), '');
     assert.equal(reloadTarget('invalid', next, EXTENSION_VERSION), '');
     assert.ok(reloadTarget(next, undefined, undefined));
+    assert.ok(reloadTarget(EXTENSION_VERSION, next, undefined));
     assert.ok(reloadTarget(EXTENSION_VERSION, next, EXTENSION_VERSION));
 });
 

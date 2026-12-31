@@ -25,6 +25,8 @@ import {
     normalizeTrafficState,
 } from '../core/traffic.js';
 import { manageIgnored, reviewChanges, reviewDuplicates } from './review.js';
+import { mountSshInstaller } from './ssh-install.js';
+import { expectBackendInstall } from './version-watch.js';
 import { postBackend, resolveTransport, syncBackend } from './transport.js';
 import { WebDavClient } from '../core/webdav.js';
 import { IndexedDbStateStore, loadLocalPassword, saveLocalPassword } from './indexeddb-state.js';
@@ -331,6 +333,17 @@ export async function mountPanel(initialEnv) {
               </span>
             </div>
             <div id="stws_backend_status" class="stws-check-body stws-muted" style="display:none;"></div>
+            <details id="stws_ssh_install">
+              <summary>SSH 安装或升级后端</summary>
+              <p>在运行酒馆的服务器上执行。命令通过 Git 下载本项目 v${escapeHtml(EXTENSION_VERSION)}，自动查找酒馆，备份配置并开启服务器插件。安装和重启分别确认。</p>
+              <select class="text_pole" aria-label="SSH 终端类型">
+                <option value="sh">Linux / macOS / Docker / Termux</option>
+                <option value="powershell">Windows PowerShell（本机 Node）</option>
+              </select>
+              <textarea readonly class="text_pole" rows="4" aria-label="SSH 安装命令" spellcheck="false"></textarea>
+              <button type="button" class="menu_button stws-btn-primary">复制 SSH 安装命令</button>
+              <div role="status" class="stws-hint"></div>
+            </details>
           </div>
 
           <div class="stws-check-item">
@@ -794,6 +807,7 @@ export async function mountPanel(initialEnv) {
             if (el) el.style.display = show ? '' : 'none';
         };
         toggleDisplay('#stws_srv_strategy_box', showServer);
+        toggleDisplay('#stws_ssh_install', !env.isTauriTavern);
         toggleDisplay('#stws_srv_offline_hint', !showServer);
     };
 
@@ -1324,6 +1338,7 @@ export async function mountPanel(initialEnv) {
     }
 
     // Tab 1 buttons
+    mountSshInstaller($('#stws_ssh_install'), expectBackendInstall);
     $('#stws_btn_ignored')?.addEventListener('click', () => runSync({ ignored: true }));
     $('#stws_btn_cleanup')?.addEventListener('click', () => runSync({ cleanup: true }));
     $('#stws_btn_preview')?.addEventListener('click', () => runSync({ dryRun: true }));
