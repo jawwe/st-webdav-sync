@@ -24,7 +24,7 @@ import {
     mergeTrafficStates,
     normalizeTrafficState,
 } from '../core/traffic.js';
-import { reviewChanges } from './review.js';
+import { reviewChanges, reviewDuplicates } from './review.js';
 import { postBackend, resolveTransport, syncBackend } from './transport.js';
 import { WebDavClient } from '../core/webdav.js';
 import { IndexedDbStateStore, loadLocalPassword, saveLocalPassword } from './indexeddb-state.js';
@@ -308,6 +308,7 @@ export async function mountPanel(initialEnv) {
           <div class="stws-btn-row">
             <button id="stws_btn_preview" class="menu_button" type="button">预览变更</button>
             <button id="stws_btn_sync_all" class="menu_button stws-btn-primary" type="button">全量/增量同步</button>
+            <button id="stws_btn_cleanup" class="menu_button" type="button">清理重复聊天</button>
             <button id="stws_btn_sync_cur" class="menu_button" type="button">同步当前聊天</button>
           </div>
           <div id="stws_progress_wrap" class="stws-progress-wrap" style="display:none;">
@@ -1070,7 +1071,7 @@ export async function mountPanel(initialEnv) {
         }
     };
 
-    const runSync = async ({ dryRun = false, filterKeys = null, pullOnly = false, automatic = false } = {}) => {
+    const runSync = async ({ dryRun = false, filterKeys = null, pullOnly = false, automatic = false, cleanup = false } = {}) => {
         if (isRunning) {
             globalThis.toastr?.warning('同步正在进行中，请稍候。', 'WebDAV Sync');
             return;
@@ -1089,11 +1090,17 @@ export async function mountPanel(initialEnv) {
             const password = getEffectivePassword(settings);
             const interactive = !automatic && !pullOnly;
             const isJgy = settings.providerId === 'jianguoyun';
-            let execute;
+            let execute, clean;
             if (mode === 'server') {
                 setProgress(true, 15, '正在通过后端直连 WebDAV...');
                 const connection = serverSettings(settings, password);
                 execute = options => syncBackend(env.serverPlugin, connection, options);
+                clean = async choices => {
+                    if (!env.serverPlugin.info?.cleanupChats) throw new Error('请先更新后端至 0.6.0 或更高版本并重启酒馆。');
+                    const data = await postBackend('cleanup', { operation: choices ? 'apply' : 'scan', choices, settings: connection });
+                    if (!data.ok || !data.report) throw new Error(data.error || '清理请求失败');
+                    return data.report;
+                };
             } else {
                 const webdav = buildWebDavClient(settings, mode, password);
                 const engine = new SyncEngine({
@@ -1123,6 +1130,7 @@ export async function mountPanel(initialEnv) {
                     },
                 });
                 execute = options => engine.sync(options);
+                clean = choices => engine.cleanupChats(choices);
             }
             const rememberTraffic = report => {
                 if (!isJgy || !report.traffic) return;
@@ -1135,6 +1143,38 @@ export async function mountPanel(initialEnv) {
                 rememberTraffic(report);
                 return report;
             };
+            if (cleanup) {
+                setStatus('扫描中', '正在比对本地和云端的单聊内容，可能需要下载云端聊天。');
+                setProgress(true, 15, '正在扫描重复聊天…');
+                const scan = await clean();
+                rememberTraffic(scan);
+                setProgress(false);
+                if (!scan.groups.length) {
+                    setStatus('扫描完成', '没有找到可合并的重复单聊。');
+                    globalThis.toastr?.info('未发现重复单聊。', 'WebDAV Sync');
+                    return;
+                }
+                setStatus('待确认', `发现 ${scan.groups.length} 组重复单聊`);
+                const active = getActiveChatKey();
+                const choices = await reviewDuplicates(scan.groups, active);
+                if (!choices) {
+                    setStatus('已取消', '未清理任何聊天。');
+                    return;
+                }
+                if (active !== getActiveChatKey()) throw new Error('当前聊天已切换，请重新扫描。');
+                setStatus('清理中', '正在重新核对并清理已选记录…');
+                setProgress(true, 50, '正在校验保留版本…');
+                const result = await clean(choices);
+                rememberTraffic(result);
+                const message = [result.summary, ...result.errors.map(e => e.message)].join('\n');
+                const area = $('#stws_report');
+                if (area) { area.textContent = message; area.style.display = ''; }
+                setStatus(result.errors.length ? '部分完成' : '已完成', result.summary);
+                if (result.errors.length) globalThis.toastr?.warning('部分文件未清理，请检查清单。', 'WebDAV Sync');
+                else globalThis.toastr?.success(result.summary, 'WebDAV Sync');
+                await refreshLogs();
+                return;
+            }
             let report;
             if (interactive) {
                 const preview = await run({ dryRun: true, filterKeys });
@@ -1187,6 +1227,13 @@ export async function mountPanel(initialEnv) {
                 await refreshLogs();
             }
         } catch (err) {
+            if (cleanup) {
+                setStatus('清理中止', err.message);
+                const area = $('#stws_report');
+                if (area) { area.textContent = err.message; area.style.display = ''; }
+                globalThis.toastr?.error('清理中止，请查看运行状态并重新扫描。', 'WebDAV Sync');
+                return;
+            }
             setStatus('失败', '最近一次同步失败');
             renderReport({
                 errors: [{ message: err?.message || String(err) }],
@@ -1246,6 +1293,7 @@ export async function mountPanel(initialEnv) {
     }
 
     // Tab 1 buttons
+    $('#stws_btn_cleanup')?.addEventListener('click', () => runSync({ cleanup: true }));
     $('#stws_btn_preview')?.addEventListener('click', () => runSync({ dryRun: true }));
     $('#stws_btn_sync_all')?.addEventListener('click', () => runSync({ dryRun: false }));
     $('#stws_btn_sync_cur')?.addEventListener('click', () => {

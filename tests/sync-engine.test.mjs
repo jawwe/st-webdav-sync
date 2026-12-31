@@ -53,7 +53,7 @@ function createMockDavServer() {
         }
         if (method === 'DELETE') {
             files.delete(relPath);
-            return new Response('', { status: 204 });
+            return new Response(null, { status: 204 });
         }
         return new Response('', { status: 405 });
     };
@@ -154,6 +154,138 @@ function createMockDevice(deviceId, availableChars = ['Alice']) {
 
     return { deviceId, items, chars, localAdapter, stateStore, logs, setItem };
 }
+
+function cleanupDevice(dav, id) {
+    const device = createMockDevice(id, ['Alice', 'Bob']);
+    const engine = new SyncEngine({ ...device, webdav: dav.createClient(), options: { deviceId: id } });
+    const add = (chatName, messages, characterDir = 'Alice') => device.setItem(ENTITY_TYPES.CHAT,
+        { characterDir, chatName, avatarUrl: characterDir + '.png' }, serializeJsonl([
+            { user_name: 'User', chat_metadata: { device: id } },
+            ...messages.map((mes, i) => ({ is_user: i % 2 === 1, mes, send_date: id })),
+        ]));
+    return { ...device, engine, add };
+}
+
+function keepVersion(group, keep) {
+    return [{ id: group.id, keys: group.versions.map(v => v.key), keepKey: keep.key, keepHash: keep.hash }];
+}
+
+test('cleanup separates characters, branches and greeting-only prefixes; scanning is read-only', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    a.add('opening', ['hi']);
+    a.add('common', ['hi', 'go']);
+    a.add('one', ['hi', 'go', 'left']);
+    a.add('two', ['hi', 'go', 'right']);
+    a.add('longer', ['hi', 'go', 'right', 'yes']);
+    a.add('other', ['hi', 'go', 'right'], 'Bob');
+    const { groups } = await a.engine.cleanupChats();
+    assert.equal(groups.length, 1);
+    assert.deepEqual(groups[0].versions.map(v => v.name).sort(), ['longer', 'two']);
+    assert.ok(dav.log.every(r => r.method === 'GET'));
+    assert.equal(a.items.size, 6);
+});
+
+test('cleanup retires duplicates locally and on WebDAV, including copies on a third stale device', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const c = cleanupDevice(dav, 'C');
+    const old = a.add('early', ['hi', 'go']);
+    const latest = a.add('latest', ['hi', 'go', 'ok']);
+    await a.engine.sync();
+    await b.engine.sync();
+    c.add('early', ['hi', 'go']); // No sync baseline; same story but different metadata.
+    const { groups } = await b.engine.cleanupChats();
+    const choice = keepVersion(groups[0], groups[0].versions.find(v => v.key === latest));
+    const done = await b.engine.cleanupChats(choice);
+    assert.deepEqual(done.errors, []);
+    assert.equal(b.items.has(old), false);
+    assert.equal(b.items.has(latest), true);
+    assert.equal([...dav.files.keys()].filter(k => k.startsWith('blobs/')).length, 1);
+    assert.equal((await b.engine.sync()).downloadedCount, 0);
+    assert.equal((await a.engine.sync()).uploadedCount, 0);
+    assert.equal((await c.engine.sync()).uploadedCount, 0);
+    assert.equal((await b.engine.sync({ dryRun: true })).actions.length, 0);
+    const fresh = cleanupDevice(dav, 'new');
+    await fresh.engine.sync();
+    assert.deepEqual([...fresh.items.keys()], [latest]);
+});
+
+for (const side of ['local', 'remote']) {
+    test('cleanup can choose a ' + side + '-only keeper and establish it on both sides', async () => {
+        const dav = createMockDavServer();
+        const a = cleanupDevice(dav, 'A');
+        const b = cleanupDevice(dav, 'B');
+        a.add('remote', ['hi', 'yes']);
+        await a.engine.sync();
+        b.add('local', ['hi', 'yes', 'new']);
+        const { groups: [group] } = await b.engine.cleanupChats();
+        const keep = group.versions.find(v => v[side]);
+        const result = await b.engine.cleanupChats(keepVersion(group, keep));
+        assert.deepEqual(result.errors, []);
+        assert.deepEqual([...b.items.keys()], [keep.key]);
+        const fresh = cleanupDevice(dav, 'fresh');
+        await fresh.engine.sync();
+        assert.deepEqual([...fresh.items.keys()], [keep.key]);
+        assert.equal(fresh.items.get(keep.key).content, b.items.get(keep.key).content);
+        assert.equal((await b.engine.sync({ dryRun: true })).actions.length, 0);
+    });
+}
+
+test('cleanup rejects stale selections and preserves files on manifest commit failure', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    a.add('first', ['hi', 'go']);
+    a.add('second', ['hi', 'go', 'yes']);
+    await a.engine.sync();
+    const { groups: [group] } = await a.engine.cleanupChats();
+    const plan = keepVersion(group, group.versions[0]);
+    dav.setFailPutAfter(0);
+    await assert.rejects(a.engine.cleanupChats(plan));
+    assert.equal(a.items.size, 2);
+    assert.equal([...dav.files.keys()].filter(k => k.startsWith('blobs/')).length, 2);
+    dav.setFailPutAfter(Infinity);
+    a.add('second', ['hi', 'go', 'yes', 'changed']);
+    await assert.rejects(a.engine.cleanupChats(plan), /重新扫描/);
+    assert.equal(a.items.size, 2);
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup distinguishes local and cloud revisions under one filename and refuses divergent siblings', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'left']);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    assert.equal(group.versions.length, 2);
+    const result = await b.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.local)));
+    assert.deepEqual(result.errors, []);
+    assert.equal([...dav.files.keys()].filter(k => k.startsWith('blobs/')).length, 1);
+    const fresh = cleanupDevice(dav, 'C');
+    await fresh.engine.sync();
+    assert.equal(fresh.items.get(key).content, b.items.get(key).content);
+    a.add('story', ['hello', 'go', 'right']);
+    a.add('extra', ['hello', 'go', 'right', 'later']);
+    assert.equal((await a.engine.cleanupChats()).groups.length, 0);
+});
+
+test('cleanup only processes selected groups and never touches unrelated same-character chats', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    for (const name of ['one', 'two']) {
+        a.add(name, ['hello', name]);
+        a.add(name + ' longer', ['hello', name, 'more']);
+    }
+    const { groups } = await a.engine.cleanupChats();
+    assert.equal(groups.length, 2);
+    const group = groups.find(g => g.versions.some(v => v.name === 'one'));
+    await a.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.name === 'one')));
+    assert.deepEqual([...a.items.values()].map(v => v.meta.chatName).sort(), ['one', 'two', 'two longer']);
+    assert.equal((await a.engine.cleanupChats()).groups.length, 1);
+});
 
 test('full initial sync, zero-change incremental sync, and single-file incremental sync', async () => {
     const dav = createMockDavServer();

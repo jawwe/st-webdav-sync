@@ -392,3 +392,12 @@ dialog.stws-review {
     .stws-review footer { justify-content: space-between; }
     .stws-review [data-count] { flex-basis: 100%; order: -1; }
 }
+
+.stws-cleanup-option { display: flex; align-items: flex-start; gap: 9px; border-top: 1px solid #ffffff20; padding: 9px 3px; cursor: pointer; }
+.stws-cleanup-option input { margin-top: 4px; flex: 0 0 auto; }
+.stws-cleanup-option > div { min-width: 0; font-size: 13px; }
+.stws-cleanup-option:has(input:checked) { background: #21645b55; }
+.stws-cleanup-option:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.stws-cleanup [data-apply]:not(:disabled) { background: #953c36; }
+.stws-cleanup .stws-review-detail { opacity: .8; }
+.stws-cleanup input[hidden] { display: none; }

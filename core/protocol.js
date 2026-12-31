@@ -147,6 +147,57 @@ export function parseJsonl(text) {
     return out;
 }
 
+// Use complete turns, not file dates, headers or the shared opening greeting.
+// An ancestor of two different continuations cannot safely link their branches.
+export function duplicateChatGroups(versions) {
+    const roots = new Map();
+    const nodes = [];
+    const node = () => {
+        const value = { children: new Map(), rows: [], tips: 0 };
+        nodes.push(value);
+        return value;
+    };
+    for (const version of versions) {
+        const rows = parseJsonl(version.text);
+        if (rows[0] && typeof rows[0] === 'object' && !('mes' in rows[0]) && ('chat_metadata' in rows[0]
+            || 'user_name' in rows[0] || 'character_name' in rows[0])) rows.shift();
+        if (!rows.length || rows.some(r => typeof r?.mes !== 'string')) continue;
+        const character = version.meta.characterDir;
+        if (!roots.has(character)) roots.set(character, node());
+        let cursor = roots.get(character);
+        for (const r of rows) {
+            const turn = JSON.stringify([r.is_user ?? r.name ?? null, Boolean(r.is_system), r.mes.replace(/\r\n/g, '\n')]);
+            if (!cursor.children.has(turn)) cursor.children.set(turn, node());
+            cursor = cursor.children.get(turn);
+        }
+        version.messages = rows.length;
+        version.excerpt = rows.at(-1).mes.slice(-180);
+        cursor.rows.push(version);
+        cursor.greeting = rows.length === 1 && !rows[0].is_user;
+    }
+    const grouped = new Map();
+    for (const n of nodes.reverse()) {
+        n.tip = n;
+        for (const child of n.children.values()) {
+            n.tips += child.tips;
+            n.tip = child.tip;
+        }
+        if (!n.rows.length) continue;
+        if (!n.tips) n.tips = 1;
+        const target = n.tips === 1 && !n.greeting ? n.tip : n;
+        if (!grouped.has(target)) grouped.set(target, []);
+        grouped.get(target).push(...n.rows);
+    }
+    // Never remove a filename when its other side belongs to a different story.
+    const counts = new Map();
+    for (const v of versions) counts.set(v.key, (counts.get(v.key) || 0) + 1);
+    return [...grouped.values()].map(group => {
+        const here = new Map();
+        for (const v of group) here.set(v.key, (here.get(v.key) || 0) + 1);
+        return group.filter(v => here.get(v.key) === counts.get(v.key));
+    }).filter(group => group.length > 1);
+}
+
 /**
  * Canonical JSON serialization for World Info / group definitions.
  * @param {any} obj

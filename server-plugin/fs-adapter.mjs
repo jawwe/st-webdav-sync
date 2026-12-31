@@ -282,7 +282,9 @@ export class FsLocalAdapter {
      */
     async deleteItem(entry) {
         const filePath = this._pathFor(entry);
-        await fs.unlink(filePath).catch(() => {});
+        await fs.unlink(filePath).catch(err => {
+            if (err.code !== 'ENOENT') throw err;
+        });
     }
 }
 

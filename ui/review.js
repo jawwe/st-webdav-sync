@@ -29,6 +29,98 @@ function add(parent, tag, text = '', cls = '') {
     return el;
 }
 
+export function reviewDuplicates(groups, activeKey) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'stws-review stws-cleanup';
+    dialog.setAttribute('aria-label', '清理重复聊天');
+    dialog.innerHTML = `
+        <header><strong>清理重复聊天</strong>
+        <p>每组只选一份保留，未选组不处理。仅比较消息正文和发言角色，时间、备注、分支备选和聊天设置可能不同。</p>
+        <input type="search" class="text_pole" placeholder="搜索角色或聊天文件名" aria-label="搜索重复聊天"></header>
+        <section></section>
+        <footer><div data-count aria-live="polite"></div>
+        <button type="button" class="menu_button" data-cancel>取消</button>
+        <button type="button" class="menu_button" data-apply>核对清理清单</button></footer>`;
+    const list = dialog.querySelector('section');
+    const search = dialog.querySelector('input');
+    const cancel = dialog.querySelector('[data-cancel]');
+    const apply = dialog.querySelector('[data-apply]');
+    const count = dialog.querySelector('[data-count]');
+    const selected = new Map();
+    let confirming = false;
+    let result = null;
+    function totals() {
+        let local = 0, remote = 0;
+        for (const { group, keep } of selected.values()) {
+            for (const v of group.versions) {
+                if (v === keep) continue;
+                if (v.local) local++;
+                if (v.remote) remote++;
+            }
+        }
+        count.textContent = `已选 ${selected.size} / ${groups.length} 组 · 删除或覆盖本地 ${local} 份、云端 ${remote} 份`;
+        apply.disabled = !selected.size;
+    }
+    const source = v => v.local && v.remote ? '本地和云端' : v.local ? '本地' : '云端';
+    function render() {
+        list.replaceChildren();
+        list.scrollTop = 0;
+        search.hidden = confirming;
+        cancel.textContent = confirming ? '返回修改' : '取消';
+        apply.textContent = confirming ? '确认清理本地和云端' : '核对清理清单';
+        if (confirming) add(list, 'p', '以下操作会永久删除或覆盖列出的版本，普通同步的安全删除开关不适用于本次清理。', 'stws-warn');
+        groups.forEach((group, index) => {
+            const { id, character, versions } = group;
+            const keep = selected.get(id)?.keep;
+            if (confirming && !keep) return;
+            if (!confirming && ![character, ...versions.map(v => v.name)].some(s => s.toLowerCase().includes(search.value.trim().toLowerCase()))) return;
+            const card = add(list, 'article');
+            add(card, 'b', `${character} · 第 ${index + 1} 组 · ${versions.length} 个版本`);
+            const active = versions.find(v => v.local && v.key === activeKey);
+            if (active && !confirming) add(card, 'div', '当前正在使用此聊天。如需删除或覆盖它，请先切换到其他聊天。', 'stws-warn');
+            for (const v of confirming ? versions : [null, ...versions]) {
+                const label = add(card, 'label', '', 'stws-cleanup-option');
+                if (!confirming) {
+                    const radio = add(label, 'input');
+                    radio.type = 'radio';
+                    radio.name = 'keep-' + index;
+                    radio.checked = v ? keep === v : !keep;
+                    radio.disabled = Boolean(active && v && v !== active);
+                    radio.onchange = () => {
+                        if (v) selected.set(id, { group, keep: v });
+                        else selected.delete(id);
+                        totals();
+                    };
+                }
+                if (!v) { add(label, 'span', '跳过此组'); continue; }
+                const details = add(label, 'div');
+                const verb = v === keep ? '保留' : v.key === keep?.key ? '覆盖' : '删除';
+                add(details, 'b', (confirming ? verb + ' · ' : '') + v.name, confirming && v !== keep ? 'stws-warn' : '');
+                add(details, 'div', [source(v), v.messages + ' 条消息', v.mtime && new Date(v.mtime).toLocaleString(), v.device].filter(Boolean).join(' · '));
+                add(details, 'div', v.excerpt, 'stws-review-detail');
+            }
+        });
+        totals();
+    }
+    search.oninput = render;
+    cancel.onclick = () => {
+        if (!confirming) return dialog.close();
+        confirming = false;
+        render();
+    };
+    apply.onclick = () => {
+        if (!confirming) { confirming = true; render(); return; }
+        result = [...selected.values()].map(({ group, keep }) => ({
+            id: group.id, keys: [...new Set(group.versions.map(v => v.key))], keepKey: keep.key, keepHash: keep.hash,
+        }));
+        dialog.close();
+    };
+    render();
+    document.body.append(dialog);
+    dialog.showModal();
+    return new Promise(resolve => dialog.addEventListener('close', () => { dialog.remove(); resolve(result); }, { once: true }));
+}
+
 export function reviewChanges(actions, inspect) {
     const dialog = document.createElement('dialog');
     dialog.className = 'stws-review';

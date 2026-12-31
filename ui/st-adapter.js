@@ -201,7 +201,7 @@ export class StFrontendAdapter {
 
     /**
      * Enumerate local character cards, solo chats, groups, group chats, and world info books.
-     * @param {{ includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
+     * @param {{ strict?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor[]>}
      */
     async listItems(opts = {}) {
@@ -244,10 +244,12 @@ export class StFrontendAdapter {
                 try {
                     const res = await postJson('/api/characters/chats', {
                         avatar_url: ch.avatar,
-                        simple: false,
+                        simple: Boolean(opts.strict),
                     });
                     if (Array.isArray(res)) chatList = res;
-                } catch {
+                    else if (opts.strict && !res?.error) throw new Error('读取聊天列表失败');
+                } catch (err) {
+                    if (opts.strict) throw err;
                     continue;
                 }
                 for (const info of chatList) {
@@ -551,10 +553,11 @@ export class StFrontendAdapter {
                 break;
             case ENTITY_TYPES.CHAT: {
                 const charInfo = this._charMap.get(entry.meta.characterDir);
-                await postJson('/api/chats/delete', {
+                const deleted = await postJson('/api/chats/delete', {
                     chatfile: `${entry.meta.chatName}.jsonl`,
                     avatar_url: charInfo?.avatar || entry.meta.avatarUrl,
                 });
+                if (deleted?.error) throw new Error(String(deleted.error));
                 break;
             }
             case ENTITY_TYPES.GROUP:

@@ -18,6 +18,7 @@ import {
     avatarToCharacterDir,
     countJsonlMessages,
     createEmptyManifest,
+    duplicateChatGroups, parseJsonl, serializeJsonl,
     isBinaryEntityType,
     makeBlobPath,
     makeConflictFileName,
@@ -207,7 +208,7 @@ export class SyncEngine {
      * @param {{
      *   webdav: import('./webdav.js').WebDavClient,
      *   localAdapter: {
-     *     listItems: (opts?: { includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
+     *     listItems: (opts?: { strict?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
      *     readItem: (item: LocalItemDescriptor) => Promise<string | Uint8Array>,
      *     writeItem: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }, content: string | Uint8Array) => Promise<LocalItemDescriptor | void>,
      *     deleteItem?: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }) => Promise<void>,
@@ -267,14 +268,15 @@ export class SyncEngine {
     /**
      * @returns {Promise<import('./protocol.js').SyncManifest>}
      */
-    async _fetchManifest() {
+    async _fetchManifest(strict = false) {
         const bytes = await this.webdav.getBytes(MANIFEST_FILE);
         if (!bytes) {
             return createEmptyManifest(this.options.deviceId);
         }
         const json = await gunzipText(bytes);
         const parsed = JSON.parse(json);
-        if (!parsed || typeof parsed !== 'object' || typeof parsed.entries !== 'object') {
+        if (!parsed || !parsed.entries || Array.isArray(parsed.entries) || typeof parsed.entries !== 'object') {
+            if (strict) throw new Error('云端清单异常，无法清理。');
             return createEmptyManifest(this.options.deviceId);
         }
         return parsed;
@@ -341,6 +343,195 @@ export class SyncEngine {
      */
     async _releaseLock() {
         await this.webdav.deleteFile(LOCK_FILE).catch(() => {});
+    }
+
+    async _readCleanupBlob(entry) {
+        if (!/^blobs\/c_[A-Za-z0-9_]+\.jsonl\.gz$/.test(entry.blobPath)) throw new Error('聊天文件路径异常，已停止清理。');
+        const bytes = await this.webdav.getBytes(entry.blobPath);
+        if (!bytes) throw new Error('云端聊天文件缺失，请检查同步目录。');
+        const text = await gunzipText(bytes);
+        if (await sha256Hex(text) !== entry.sha256) throw new Error('云端聊天已变化，请重新扫描。');
+        return text;
+    }
+
+    async _duplicateGroups(manifest, keys) {
+        const items = await this.localAdapter.listItems({
+            includeCharacters: false, includeChats: true, includeGroups: false, includeWorlds: false, strict: true,
+        });
+        const byCharacter = new Map();
+        const add = (key, entry, side) => {
+            if (entry.type !== ENTITY_TYPES.CHAT || (keys && !keys.has(key))) return;
+            const { characterDir, chatName } = entry.meta;
+            if (![characterDir, chatName].every(s => typeof s === 'string' && s && !/[\\/\0]/.test(s) && s !== '.' && s !== '..')
+                || makeLogicalKey(ENTITY_TYPES.CHAT, entry.meta) !== key || key !== entry.key) {
+                throw new Error('聊天文件名异常，已停止清理。');
+            }
+            if (!byCharacter.has(characterDir)) byCharacter.set(characterDir, new Map());
+            const group = byCharacter.get(characterDir);
+            if (!group.has(key)) group.set(key, { key });
+            group.get(key)[side] = entry;
+        };
+        for (const item of items) add(item.key, item, 'local');
+        for (const [key, entry] of Object.entries(manifest.entries)) {
+            if (!entry.deleted) add(key, entry, 'remote');
+        }
+        const result = [];
+        for (const files of byCharacter.values()) {
+            const versions = [];
+            for (const { key, local, remote } of files.values()) {
+                if (files.size === 1 && !(local && remote)) continue;
+                const text = local ? await this.localAdapter.readItem(local) : null;
+                const hash = local ? await sha256Hex(text) : null;
+                const cloud = remote && (hash !== remote.sha256 || keys) ? await this._readCleanupBlob(remote) : null;
+                // Browser APIs may normalize JSONL formatting when saving a downloaded chat.
+                const same = local && remote && (hash === remote.sha256
+                    || serializeJsonl(parseJsonl(text)) === serializeJsonl(parseJsonl(cloud)));
+                if (local) versions.push({ key, meta: local.meta, hash, text, local, remote: same ? remote : null });
+                if (remote && !same) versions.push({ key, meta: remote.meta, hash: remote.sha256, text: cloud, remote });
+            }
+            for (const group of duplicateChatGroups(versions)) {
+                // A filename can have different local and remote content. Bind both to the confirmation.
+                const snapshot = group.map(v => JSON.stringify([v.key, v.hash, !!v.local, v.remote?.sha256])).sort();
+                const id = await sha256Hex(JSON.stringify(snapshot));
+                result.push({ id, group });
+            }
+        }
+        return result;
+    }
+
+    /** Read-only when no choices are supplied. Never trust client paths or deletion lists. */
+    async cleanupChats(choices) {
+        const apply = choices !== undefined;
+        if (apply && (!Array.isArray(choices) || !choices.length || !this.localAdapter.deleteItem
+            || choices.some(c => !Array.isArray(c?.keys) || !c.keys.includes(c.keepKey) || !c.keepHash))) {
+            throw new Error('请先选择要保留的聊天。');
+        }
+        const startUp = this.webdav.bytesUploaded || 0;
+        const startDown = this.webdav.bytesDownloaded || 0;
+        if (apply) await this._acquireLock(false);
+        try {
+            const manifest = await this._fetchManifest(true);
+            const priorEntries = apply ? await sha256Hex(JSON.stringify(manifest.entries)) : null;
+            const keys = apply ? new Set(choices.flatMap(c => c.keys)) : null;
+            const groups = await this._duplicateGroups(manifest, keys);
+            const traffic = () => this.options.trafficState ? addTrafficUsage(
+                mergeTrafficStates(this.options.trafficState, manifest.traffic),
+                { uploadedBytes: this.webdav.bytesUploaded - startUp, downloadedBytes: this.webdav.bytesDownloaded - startDown }
+            ) : null;
+            if (!apply) return {
+                traffic: traffic(),
+                groups: groups.map(({ id, group }) => ({
+                    id, character: group[0].meta.characterDir,
+                    versions: group.map(v => ({
+                        key: v.key, hash: v.hash, name: v.meta.chatName, messages: v.messages,
+                        excerpt: v.excerpt, local: !!v.local, remote: !!v.remote,
+                        mtime: v.local?.mtime || v.remote?.mtime, device: v.remote?.updatedBy,
+                    })),
+                })),
+            };
+
+            const remaining = new Map(groups.map(g => [g.id, g.group]));
+            const plans = choices.map(c => {
+                const group = remaining.get(c.id);
+                remaining.delete(c.id);
+                const keep = group?.find(v => v.key === c.keepKey && v.hash === c.keepHash);
+                if (!keep) throw new Error('聊天内容或位置已变化，请重新扫描。');
+                const names = new Map();
+                for (const v of group) {
+                    const folded = v.key.normalize().toLowerCase();
+                    if (names.has(folded) && names.get(folded) !== v.key) throw new Error('存在可能指向同一文件的名称，请手动检查。');
+                    names.set(folded, v.key);
+                }
+                return { group, keep };
+            });
+            const now = new Date().toISOString();
+            const device = this.options.deviceId;
+            const removeBlobs = new Set();
+            const removeLocal = [];
+            const removedKeys = new Set();
+            const updatedLocalKeys = [];
+            const baselines = {};
+            const type = ENTITY_TYPES.CHAT;
+            // Publish verified keepers first. Old blobs remain readable until the new manifest commits.
+            for (const { group, keep } of plans) {
+                const { key, meta, text, hash } = keep;
+                const other = group.filter(v => v !== keep);
+                const oldLocal = other.find(v => v.key === key && v.local);
+                const discarded = other.filter(v => v.key === key).map(v => v.hash);
+                let entry = keep.remote;
+                if (!entry) {
+                    const blobPath = makeBlobPath(type, meta, await sha256Hex(key + ':' + hash));
+                    const gz = await gzipText(text);
+                    await this.webdav.putBytes(blobPath, gz);
+                    entry = { key, type, meta, blobPath, sha256: hash, rawSize: toUint8Array(text).length,
+                        gzSize: gz.length, mtime: keep.local.mtime || Date.now(), msgCount: keep.messages,
+                        updatedAt: now, updatedBy: device, deleted: false };
+                    await this._readCleanupBlob(entry);
+                }
+                let local = keep.local;
+                if (!local) {
+                    if (oldLocal && await sha256Hex(await this.localAdapter.readItem(oldLocal.local)) !== oldLocal.hash) {
+                        throw new Error('本地聊天已变化，请重新扫描。');
+                    }
+                    local = await this.localAdapter.writeItem({ key, type, meta }, text);
+                    updatedLocalKeys.push(key);
+                }
+                const saved = await this.localAdapter.readItem(local || { key, type, meta });
+                const localHash = await sha256Hex(saved);
+                if (localHash !== hash && serializeJsonl(parseJsonl(saved)) !== serializeJsonl(parseJsonl(text))) {
+                    throw new Error('保留项写入校验失败，已停止清理。');
+                }
+                manifest.entries[key] = { ...entry, cleanupRejected: [...(entry.cleanupRejected || []), ...discarded] };
+                baselines[key] = { key, type, baseHash: entry.sha256, localHash, quickSig: local?.quickSig || '',
+                    blobPath: entry.blobPath, msgCount: keep.messages, mtime: local?.mtime || Date.now(), lastSyncAt: now };
+                for (const v of other) {
+                    if (v.remote) removeBlobs.add(v.remote.blobPath);
+                    if (v.key === key) continue;
+                    if (v.local) removeLocal.push(v);
+                    removedKeys.add(v.key);
+                    const prev = manifest.entries[v.key];
+                    manifest.entries[v.key] = { ...prev, key: v.key, type, meta: v.meta, deleted: true,
+                        cleanup: true, sha256: v.hash, updatedAt: now, updatedBy: device,
+                        cleanupRejected: [...(prev?.cleanupRejected || []), v.hash] };
+                }
+            }
+            const current = await this._fetchManifest(true);
+            if (await sha256Hex(JSON.stringify(current.entries)) !== priorEntries) {
+                throw new Error('清理期间云端清单已变化，未删除文件，请重新扫描。');
+            }
+            const usage = traffic();
+            if (usage) this.options.trafficState = usage;
+            await this._saveManifest(manifest);
+            const committed = await this._fetchManifest(true);
+            if (JSON.stringify(committed.entries) !== JSON.stringify(manifest.entries)) {
+                throw new Error('云端清单写入校验失败，未删除文件，请重新扫描。');
+            }
+            const errors = [];
+            const live = new Set(Object.values(manifest.entries).filter(e => !e.deleted).map(e => e.blobPath));
+            for (const blob of removeBlobs) {
+                if (live.has(blob)) continue;
+                try { await this.webdav.deleteFile(blob); }
+                catch (err) { errors.push({ message: `云端文件清理失败：${blob} · ${err.message}` }); }
+            }
+            for (const v of removeLocal) {
+                try {
+                    if (await sha256Hex(await this.localAdapter.readItem(v.local)) !== v.hash) throw new Error('内容已变化，已保留');
+                    await this.localAdapter.deleteItem(v.local);
+                    updatedLocalKeys.push(v.key);
+                } catch (err) { errors.push({ message: `${v.meta.chatName} · ${err.message}` }); }
+            }
+            await this.stateStore.setMany(baselines);
+            await this.stateStore.removeMany?.([...removedKeys]);
+            const replaced = plans.reduce((sum, p) => sum + p.group.length - 1, 0);
+            const summary = errors.length
+                ? `已保留 ${plans.length} 份，清理有 ${errors.length} 项异常，请检查详情。`
+                : `清理完成：保留 ${plans.length} 份，删除或覆盖 ${replaced} 个重复版本。`;
+            const report = { finishedAt: new Date().toISOString(), updatedLocalKeys, errors, traffic: usage, summary };
+            await this.stateStore.appendLog?.(report);
+            return report;
+        } finally {
+            if (apply) await this._releaseLock();
+        }
     }
 
     /**
@@ -445,7 +636,13 @@ export class SyncEngine {
             /** @type {SyncAction['action']} */
             let action = 'noop';
 
-            if (localHash && remoteHash && localHash === remoteHash) {
+            if (localHash && remoteEntry?.cleanup && remoteDeleted) {
+                // A stale device must not recreate a retired chat even without a baseline.
+                action = remoteEntry.cleanupRejected?.includes(localHash) ? 'noop' : 'conflict';
+            } else if (localHash && remoteHash && remoteHash !== localHash && remoteEntry.cleanupRejected?.includes(localHash)) {
+                action = 'conflict';
+            } else if (localHash && remoteHash && (localHash === remoteHash
+                || (baseHash === remoteHash && baseRecord?.localHash === localHash))) {
                 action = 'noop';
             } else if (localHash && !remoteHash) {
                 if (remoteDeleted && baseHash && localHash === baseHash) {
@@ -737,6 +934,7 @@ export class SyncEngine {
                     updatedAt: nowIso,
                     updatedBy: this.options.deviceId,
                     deleted: false,
+                    cleanupRejected: existingEntry?.cleanupRejected,
                 };
                 manifestDirty = true;
                 report.uploadedCount++;

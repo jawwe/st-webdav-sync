@@ -120,6 +120,17 @@ test('panel requests reach the installed backend and preserve scope and saved se
     const remaining = await syncBackend(server, settings, {});
     assert.equal(remaining.uploadedCount, 1);
     assert.equal((await postBackend('sync', {})).report.uploadedCount, 0);
+    assert.equal(server.info.cleanupChats, true);
+    const scan = await postBackend('cleanup', { operation: 'scan', settings });
+    const [group] = scan.report.groups;
+    const keep = group.versions.find(v => v.key === key);
+    assert.equal((await postBackend('cleanup', { operation: 'apply', choices: [] })).ok, false);
+    const cleanup = await postBackend('cleanup', { operation: 'apply', settings, choices: [{
+        id: group.id, keepKey: keep.key, keepHash: keep.hash, keys: group.versions.map(v => v.key),
+    }] });
+    assert.deepEqual(cleanup.report.errors, []);
+    assert.deepEqual(await fs.readdir(path.join(userDir, 'chats', 'Alice')), ['first.jsonl']);
+    assert.equal((await postBackend('sync', {})).report.downloadedCount, 0);
 });
 
 test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and worlds', async () => {

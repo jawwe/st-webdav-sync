@@ -125,7 +125,7 @@ function createWebDav(overrides = {}) {
 
 /**
  * Execute a server-side sync run with concurrency guard.
- * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, decisions?: any[], inspect?: boolean, userDataDir?: string }} [opts]
+ * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, decisions?: any[], inspect?: boolean, cleanup?: boolean, choices?: any[], userDataDir?: string }} [opts]
  */
 async function runSync(opts = {}, active = config) {
     if (running) {
@@ -156,7 +156,7 @@ async function runSync(opts = {}, active = config) {
             },
         });
 
-        const report = await engine.sync({
+        const report = opts.cleanup ? await engine.cleanupChats(opts.choices) : await engine.sync({
             dryRun: Boolean(opts.dryRun),
             forceUnlock: Boolean(opts.forceUnlock),
             filterKeys: opts.filterKeys,
@@ -210,6 +210,7 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
             id: info.id,
             scopedSync: true,
             reviewSync: true,
+            cleanupChats: true,
             updateStatus,
             version: EXTENSION_VERSION,
             platform: process.platform,
@@ -258,6 +259,22 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
             res.json(diag);
         } catch (err) {
             res.status(500).json({ ok: false, error: err?.message || String(err) });
+        }
+    });
+
+    router.post('/cleanup', async (req, res) => {
+        try {
+            const { operation, choices, settings } = req.body || {};
+            if (operation !== 'scan' && !(operation === 'apply' && Array.isArray(choices) && choices.length)) {
+                return res.status(400).json({ ok: false, error: '清理请求无效' });
+            }
+            const report = await runSync({
+                cleanup: true, dryRun: operation === 'scan', userDataDir: resolveUserDataDir(req),
+                choices: operation === 'apply' ? choices : undefined,
+            }, mergeConfig(settings || {}));
+            res.json({ ok: true, report });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err.message });
         }
     });
 
