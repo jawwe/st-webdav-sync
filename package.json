@@ -1,6 +1,6 @@
 {
   "name": "st-webdav-sync",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Zero-dependency WebDAV chat & World Info synchronizer for SillyTavern and TauriTavern",
   "type": "module",
   "scripts": {
@@ -10,5 +10,5 @@
   "engines": {
     "node": ">=18.0.0"
   },
-  "license": "MIT"
+  "license": "AGPL-3.0-only"
 }
