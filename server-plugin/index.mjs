@@ -15,8 +15,8 @@ import { FileStateStore, FsLocalAdapter, writeFileAtomic } from './fs-adapter.mj
 import { DailyScheduler } from './scheduler.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = path.join(__dirname, 'config.json');
-const STATE_PATH = path.join(__dirname, 'state', 'sync-state.json');
+let configPath;
+export const version = EXTENSION_VERSION;
 
 export const info = {
     id: 'st-webdav-sync',
@@ -43,7 +43,8 @@ const DEFAULT_CONFIG = {
 };
 
 let config = { ...DEFAULT_CONFIG };
-const stateStore = new FileStateStore(STATE_PATH);
+/** @type {FileStateStore} */
+let stateStore;
 let running = false;
 /** @type {any} */
 let lastReport = null;
@@ -58,7 +59,7 @@ let scheduler = null;
  */
 async function loadConfig() {
     try {
-        const raw = JSON.parse(await fs.readFile(CONFIG_PATH, 'utf8'));
+        const raw = JSON.parse(await fs.readFile(configPath, 'utf8'));
         config = { ...DEFAULT_CONFIG, ...raw };
     } catch {
         config = { ...DEFAULT_CONFIG };
@@ -69,7 +70,7 @@ async function loadConfig() {
  * Save persisted config atomically.
  */
 async function saveConfig(next) {
-    await writeFileAtomic(CONFIG_PATH, JSON.stringify(next, null, 2));
+    await writeFileAtomic(configPath, JSON.stringify(next, null, 2));
 }
 
 // Never reuse a stored password for a different WebDAV target or account.
@@ -185,7 +186,9 @@ async function runSync(opts = {}, active = config) {
  * Initialize plugin and register routes under `/api/plugins/st-webdav-sync/*`.
  * @param {any} router Express Router provided by SillyTavern
  */
-export async function init(router) {
+export async function init(router, { dataDir = __dirname, updateStatus = 'manual' } = {}) {
+    configPath = path.join(dataDir, 'config.json');
+    stateStore = new FileStateStore(path.join(dataDir, 'state', 'sync-state.json'));
     await loadConfig();
     lastSyncAt = await stateStore.getLastSyncAt();
 
@@ -207,6 +210,7 @@ export async function init(router) {
             ok: true,
             id: info.id,
             scopedSync: true,
+            updateStatus,
             version: EXTENSION_VERSION,
             platform: process.platform,
             running,

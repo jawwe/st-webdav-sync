@@ -5,6 +5,7 @@
 
 import { loadSettings, mountPanel } from './ui/panel.js';
 import { startStaleGuard } from './ui/stale-guard.js';
+import { watchVersions } from './ui/version-watch.js';
 import { detectEnvironment } from './ui/st-adapter.js';
 
 /**
@@ -32,7 +33,8 @@ async function init() {
         await waitForHostReady();
         const env = await detectEnvironment();
         const settings = loadSettings(env.isTauriTavern);
-        const { runSync } = await mountPanel(env);
+        const { runSync, panelBusy } = await mountPanel(env);
+        watchVersions(env.serverPlugin.info?.version, panelBusy);
 
         if (env.serverPlugin.available) {
             startStaleGuard();

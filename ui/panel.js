@@ -254,7 +254,7 @@ function formatLocalTime(iso) {
 /**
  * Mount the 3-tab extension UI panel into `#extensions_settings2` (fallback `#extensions_settings`).
  * @param {{ isTauriTavern: boolean, serverPlugin: { available: boolean, info?: any } }} initialEnv
- * @returns {Promise<{ runSync: (opts?: any) => Promise<void> }>}
+ * @returns {Promise<{ runSync: (opts?: any) => Promise<void>, panelBusy: () => boolean }>}
  */
 export async function mountPanel(initialEnv) {
     const env = { ...initialEnv, serverPlugin: { ...initialEnv.serverPlugin } };
@@ -262,6 +262,8 @@ export async function mountPanel(initialEnv) {
     const stateStore = new IndexedDbStateStore();
     const adapter = new StFrontendAdapter();
     let isRunning = false;
+    let connectionDirty = false;
+    let scheduleDirty = false;
     /** @type {number | null} */
     let intervalTimer = null;
 
@@ -575,7 +577,7 @@ export async function mountPanel(initialEnv) {
     const container = document.querySelector('#extensions_settings2') || document.querySelector('#extensions_settings');
     if (!container) {
         console.warn('[WebDAV Sync] Extensions settings container not found.');
-        return { runSync: async () => {} };
+        return { runSync: async () => {}, panelBusy: () => false };
     }
     container.insertAdjacentHTML('beforeend', rootHtml);
 
@@ -914,6 +916,10 @@ export async function mountPanel(initialEnv) {
             const stData = stRes.ok ? await stRes.json() : {};
             const cfg = cfgData.config || {};
             const info = env.serverPlugin.info || {};
+            const updateLabel = {
+                current: '启动时已检查更新', updated: '启动时已更新', offline: '更新检查失败，使用本地版本',
+                disabled: '自动更新已关闭', fallback: '新版本加载失败，已回退',
+            }[info.updateStatus] || '手动安装';
 
             const enabledEl = /** @type {HTMLInputElement | null} */ ($('#stws_srv_enabled'));
             if (enabledEl) enabledEl.checked = Boolean(cfg.scheduleEnabled);
@@ -934,7 +940,7 @@ export async function mountPanel(initialEnv) {
                 const lastLabel = stData.lastSyncAt ? formatLocalTime(stData.lastSyncAt) : '无';
                 const verLabel = info.version ? `v${escapeHtml(info.version)}` : '';
                 const platLabel = info.platform ? escapeHtml(info.platform) : '';
-                statusEl.innerHTML = `<div class="stws-ok">✓ 后端已连接 ${verLabel} ${platLabel ? `(${platLabel})` : ''} · ${stateLabel}</div>`
+                statusEl.innerHTML = `<div class="stws-ok">✓ 后端已连接 ${verLabel} ${platLabel ? `(${platLabel})` : ''} · ${stateLabel} · ${updateLabel}</div>`
                     + `<div class="stws-muted">定时任务：${schedLabel} ｜ 上次同步：${escapeHtml(lastLabel)}</div>`;
             }
         } catch (err) {
@@ -974,6 +980,7 @@ export async function mountPanel(initialEnv) {
                 if (!data.ok) throw new Error(data.error || '后端配置保存失败');
             }
             saveLocalPassword(draft.storePasswordLocalOnly ? draft.password : '');
+            connectionDirty = JSON.stringify(readConnection()) !== JSON.stringify(draft);
             Object.assign(settings, draft, { password: draft.storePasswordLocalOnly ? '' : draft.password });
             getStContext().saveSettingsDebounced?.();
             updateDerivedUrlPreview();
@@ -993,6 +1000,7 @@ export async function mountPanel(initialEnv) {
                 scheduleTime: $val('#stws_srv_time').value || '05:00',
             });
             if (!data.ok) throw new Error(data.error || '定时策略保存失败');
+            scheduleDirty = false;
             await refreshBackendStatus(false, false);
             globalThis.toastr?.success('定时策略已保存。', 'WebDAV Sync');
         } catch (err) {
@@ -1181,6 +1189,9 @@ export async function mountPanel(initialEnv) {
         }
     };
 
+    $('#st_webdav_sync_container [data-pane="webdav"]')?.addEventListener('input', () => { connectionDirty = true; });
+    $('#stws_srv_strategy_box')?.addEventListener('input', () => { scheduleDirty = true; });
+
     // Provider preset change handler
     $('#stws_provider_id')?.addEventListener('change', () => {
         syncProviderUi(true);
@@ -1291,5 +1302,5 @@ export async function mountPanel(initialEnv) {
     await refreshLogs();
     resetFrontendTimer();
 
-    return { runSync };
+    return { runSync, panelBusy: () => isRunning || connectionDirty || scheduleDirty };
 }
