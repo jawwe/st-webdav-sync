@@ -68,8 +68,30 @@ async function loadConfig() {
 /**
  * Save persisted config atomically.
  */
-async function saveConfig() {
-    await writeFileAtomic(CONFIG_PATH, JSON.stringify(config, null, 2));
+async function saveConfig(next) {
+    await writeFileAtomic(CONFIG_PATH, JSON.stringify(next, null, 2));
+}
+
+// Never reuse a stored password for a different WebDAV target or account.
+function mergeConfig(body) {
+    const sameAccount = (body.baseUrl === undefined || body.baseUrl === config.baseUrl)
+        && (body.username === undefined || body.username === config.username);
+    return {
+        ...config,
+        baseUrl: body.baseUrl !== undefined ? String(body.baseUrl).trim() : config.baseUrl,
+        username: body.username !== undefined ? String(body.username).trim() : config.username,
+        password: body.password ? String(body.password) : (sameAccount ? config.password : ''),
+        deviceId: body.deviceId ? String(body.deviceId).trim() : config.deviceId,
+        includeCharacters: body.includeCharacters ?? config.includeCharacters,
+        includeChats: body.includeChats ?? config.includeChats,
+        includeGroups: body.includeGroups ?? config.includeGroups,
+        includeWorlds: body.includeWorlds ?? config.includeWorlds,
+        conflictStrategy: body.conflictStrategy || config.conflictStrategy,
+        safeDelete: body.safeDelete ?? config.safeDelete,
+        minIntervalMs: body.minIntervalMs !== undefined ? Math.max(0, Number(body.minIntervalMs)) : config.minIntervalMs,
+        scheduleEnabled: body.scheduleEnabled ?? config.scheduleEnabled,
+        scheduleTime: body.scheduleTime ? String(body.scheduleTime) : config.scheduleTime,
+    };
 }
 
 /**
@@ -104,13 +126,13 @@ function createWebDav(overrides = {}) {
 
 /**
  * Execute a server-side sync run with concurrency guard.
- * @param {{ dryRun?: boolean, forceUnlock?: boolean, userDataDir?: string }} [opts]
+ * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, userDataDir?: string }} [opts]
  */
-async function runSync(opts = {}) {
+async function runSync(opts = {}, active = config) {
     if (running) {
         throw new Error('后端同步正在进行中，请稍候。');
     }
-    if (!config.baseUrl) {
+    if (!active.baseUrl) {
         throw new Error('请先配置 WebDAV 目录地址并保存到后端插件。');
     }
 
@@ -118,20 +140,20 @@ async function runSync(opts = {}) {
     try {
         const targetDir = opts.userDataDir || resolveUserDataDir();
         const adapter = new FsLocalAdapter(targetDir);
-        const isJianguoyun = inferProviderFromBaseUrl(config.baseUrl).providerId === 'jianguoyun';
+        const isJianguoyun = inferProviderFromBaseUrl(active.baseUrl).providerId === 'jianguoyun';
         const storedTraffic = isJianguoyun ? normalizeTrafficState(await stateStore.getTraffic()) : null;
         const engine = new SyncEngine({
-            webdav: createWebDav(),
+            webdav: createWebDav(active),
             localAdapter: adapter,
             stateStore,
             options: {
-                deviceId: config.deviceId || `st-server-${os.hostname()}`,
-                includeCharacters: Boolean(config.includeCharacters),
-                includeChats: Boolean(config.includeChats),
-                includeGroups: Boolean(config.includeGroups),
-                includeWorlds: Boolean(config.includeWorlds),
-                conflictStrategy: /** @type {any} */ (config.conflictStrategy || 'keep-both'),
-                safeDelete: Boolean(config.safeDelete),
+                deviceId: active.deviceId || `st-server-${os.hostname()}`,
+                includeCharacters: Boolean(active.includeCharacters),
+                includeChats: Boolean(active.includeChats),
+                includeGroups: Boolean(active.includeGroups),
+                includeWorlds: Boolean(active.includeWorlds),
+                conflictStrategy: /** @type {any} */ (active.conflictStrategy || 'keep-both'),
+                safeDelete: Boolean(active.safeDelete),
                 trafficState: storedTraffic,
             },
         });
@@ -139,6 +161,8 @@ async function runSync(opts = {}) {
         const report = await engine.sync({
             dryRun: Boolean(opts.dryRun),
             forceUnlock: Boolean(opts.forceUnlock),
+            filterKeys: opts.filterKeys,
+            pullOnly: Boolean(opts.pullOnly),
         });
 
         let latestTraffic = null;
@@ -182,6 +206,7 @@ export async function init(router) {
         res.json({
             ok: true,
             id: info.id,
+            scopedSync: true,
             version: EXTENSION_VERSION,
             platform: process.platform,
             running,
@@ -207,25 +232,10 @@ export async function init(router) {
         try {
             const body = req.body || {};
             const capturedRoot = req.user?.directories?.root;
-            config = {
-                ...config,
-                baseUrl: body.baseUrl !== undefined ? String(body.baseUrl).trim() : config.baseUrl,
-                username: body.username !== undefined ? String(body.username).trim() : config.username,
-                // Preserve existing stored password when client sends empty string.
-                password: body.password ? String(body.password) : config.password,
-                deviceId: body.deviceId ? String(body.deviceId).trim() : config.deviceId,
-                userDataDir: body.userDataDir ? String(body.userDataDir).trim() : (capturedRoot || config.userDataDir),
-                includeCharacters: body.includeCharacters ?? config.includeCharacters,
-                includeChats: body.includeChats ?? config.includeChats,
-                includeGroups: body.includeGroups ?? config.includeGroups,
-                includeWorlds: body.includeWorlds ?? config.includeWorlds,
-                conflictStrategy: body.conflictStrategy || config.conflictStrategy,
-                safeDelete: body.safeDelete ?? config.safeDelete,
-                minIntervalMs: body.minIntervalMs !== undefined ? Math.max(0, Number(body.minIntervalMs)) : config.minIntervalMs,
-                scheduleEnabled: body.scheduleEnabled ?? config.scheduleEnabled,
-                scheduleTime: body.scheduleTime ? String(body.scheduleTime) : config.scheduleTime,
-            };
-            await saveConfig();
+            const next = mergeConfig(body);
+            next.userDataDir = body.userDataDir ? String(body.userDataDir).trim() : (capturedRoot || config.userDataDir);
+            await saveConfig(next);
+            config = next;
             scheduler?.configure({ enabled: config.scheduleEnabled, time: config.scheduleTime });
             res.json({
                 ok: true,
@@ -239,11 +249,7 @@ export async function init(router) {
     router.post('/test', async (req, res) => {
         try {
             const body = req.body || {};
-            const client = createWebDav({
-                baseUrl: body.baseUrl || config.baseUrl,
-                username: body.username || config.username,
-                password: body.password || config.password,
-            });
+            const client = createWebDav(mergeConfig(body));
             const diag = await client.testConnection();
             res.json(diag);
         } catch (err) {
@@ -255,11 +261,17 @@ export async function init(router) {
         try {
             const body = req.body || {};
             const userDataDir = resolveUserDataDir(req);
+            if (body.filterKeys != null && (!Array.isArray(body.filterKeys)
+                || !body.filterKeys.every(key => typeof key === 'string'))) {
+                return res.status(400).json({ ok: false, error: '无效的同步范围' });
+            }
             const report = await runSync({
                 dryRun: Boolean(body.dryRun),
                 forceUnlock: Boolean(body.forceUnlock),
                 userDataDir,
-            });
+                filterKeys: body.filterKeys,
+                pullOnly: Boolean(body.pullOnly),
+            }, mergeConfig(body.settings || {}));
             res.json({ ok: true, report });
         } catch (err) {
             res.status(500).json({ ok: false, error: err?.message || String(err) });

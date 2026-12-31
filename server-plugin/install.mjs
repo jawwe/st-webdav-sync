@@ -52,6 +52,8 @@ async function main() {
     await fs.rm(targetServer, { recursive: true, force: true });
 
     await fs.cp(path.join(repoRoot, 'core'), targetCore, { recursive: true });
+    // SillyTavern's plugins/package.json defaults to CommonJS, but core/*.js uses ESM.
+    await fs.writeFile(path.join(targetCore, 'package.json'), '{"type":"module"}\n', 'utf8');
     await fs.cp(path.join(repoRoot, 'server-plugin'), targetServer, {
         recursive: true,
         filter: (src) => {

@@ -32,14 +32,15 @@ async function init() {
         await waitForHostReady();
         const env = await detectEnvironment();
         const settings = loadSettings(env.isTauriTavern);
-        const { runFrontendSync } = await mountPanel(env);
+        const { runSync } = await mountPanel(env);
 
         if (env.serverPlugin.available) {
             startStaleGuard();
-        } else if (settings.autoPullOnStartup && settings.baseUrl) {
+        }
+        if (settings.autoPullOnStartup && settings.baseUrl) {
             // Delay slightly so startup UI stays snappy.
             setTimeout(() => {
-                runFrontendSync({ pullOnly: true });
+                runSync({ pullOnly: true });
             }, 3000);
         }
 

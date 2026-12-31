@@ -3,13 +3,44 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FileStateStore, FsLocalAdapter, writeFileAtomic } from '../server-plugin/fs-adapter.mjs';
 import { computeNextRun, parseTimeOfDay } from '../server-plugin/scheduler.mjs';
 import { SyncEngine } from '../core/sync-engine.js';
 import { WebDavClient } from '../core/webdav.js';
 import { ENTITY_TYPES, canonicalizeJson, makeLogicalKey, serializeJsonl } from '../core/protocol.js';
+import { resolveTransport, syncBackend, postBackend } from '../ui/transport.js';
 
-function createMemoryDav() {
+test('automatic transport prefers the backend and leaves explicit choices intact', async () => {
+    assert.equal(resolveTransport('auto', { available: false }), 'st-proxy');
+    assert.equal(resolveTransport('auto', { available: true }), 'server');
+    for (const mode of ['st-proxy', 'direct', 'custom-proxy']) {
+        assert.equal(resolveTransport(mode, { available: true }), mode);
+    }
+    await assert.rejects(syncBackend({ info: {} }, {}, { pullOnly: true }), /更新后端/);
+});
+
+async function installPlugin(t) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stsync-install-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const plugins = path.join(root, 'plugins');
+    await fs.mkdir(plugins);
+    await fs.writeFile(path.join(plugins, 'package.json'), '{"type":"commonjs"}');
+    const installer = fileURLToPath(new URL('../server-plugin/install.mjs', import.meta.url));
+    execFileSync(process.execPath, [installer, root]);
+    const entry = path.join(plugins, 'st-webdav-sync', 'index.mjs');
+    const plugin = await import(pathToFileURL(entry).href);
+    return { root, plugin };
+}
+
+test('installed server plugin loads under SillyTavern’s CommonJS plugins directory', async (t) => {
+    const { plugin } = await installPlugin(t);
+    assert.equal(plugin.info.id, 'st-webdav-sync');
+    assert.equal(typeof plugin.init, 'function');
+});
+
+function memoryFetch() {
     const files = new Map();
     const fetchImpl = async (url, init = {}) => {
         const method = init.method || 'GET';
@@ -27,16 +58,66 @@ function createMemoryDav() {
         }
         if (method === 'DELETE') {
             files.delete(rel);
-            return new Response('', { status: 204 });
+            return new Response(null, { status: 204 });
         }
         return new Response('', { status: 405 });
     };
+    return fetchImpl;
+}
+
+function createMemoryDav() {
+    const fetchImpl = memoryFetch();
     return () => new WebDavClient({
         baseUrl: 'https://dav.mock.local/st-sync/',
         minIntervalMs: 0,
         fetchImpl,
     });
 }
+
+test('panel requests reach the installed backend and preserve scope and saved settings', async (t) => {
+    const { root, plugin } = await installPlugin(t);
+    const routes = new Map();
+    const register = method => (route, handler) => routes.set(method + route, handler);
+    await plugin.init({ get: register('GET'), post: register('POST') });
+    const originalFetch = globalThis.fetch;
+    t.after(async () => {
+        globalThis.fetch = originalFetch;
+        delete globalThis.SillyTavern;
+        await plugin.exit();
+    });
+    const userDir = path.join(root, 'data', 'test-user');
+    for (const name of ['first', 'second']) {
+        await writeFileAtomic(path.join(userDir, 'chats', 'Alice', name + '.jsonl'), '{"mes":"hi"}\n');
+    }
+    const dav = memoryFetch();
+    globalThis.SillyTavern = { getContext: () => ({}) };
+    globalThis.fetch = async (url, init) => {
+        if (url.startsWith('https://dav.mock.local/st-sync/')) return dav(url, init);
+        assert.ok(url.startsWith('/api/plugins/st-webdav-sync/'), url);
+        const req = { user: { directories: { root: userDir } }, body: JSON.parse(init.body) };
+        let response;
+        await routes.get(init.method + url.slice(url.lastIndexOf('/')))(req, {
+            json(data) { response = Response.json(data); },
+            status() { return this; },
+        });
+        return response;
+    };
+    const server = {};
+    routes.get('GET/health')({}, { json(info) { server.info = info; } });
+    const settings = { baseUrl: 'https://dav.mock.local/st-sync/', username: 'test', password: 'example', minIntervalMs: 0 };
+    assert.equal((await postBackend('test', settings)).ok, true);
+    assert.equal((await postBackend('config', settings)).ok, true);
+    const preview = await syncBackend(server, settings, { dryRun: true });
+    assert.equal(preview.counts.push, 2);
+    const startup = await syncBackend(server, settings, { pullOnly: true });
+    assert.equal(startup.uploadedCount, 0);
+    const key = makeLogicalKey(ENTITY_TYPES.CHAT, { characterDir: 'Alice', chatName: 'first' });
+    const current = await syncBackend(server, settings, { filterKeys: [key] });
+    assert.equal(current.uploadedCount, 1);
+    const remaining = await syncBackend(server, settings, {});
+    assert.equal(remaining.uploadedCount, 1);
+    assert.equal((await postBackend('sync', {})).report.uploadedCount, 0);
+});
 
 test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and worlds', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'stsync-fs-test-'));
