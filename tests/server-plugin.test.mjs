@@ -131,6 +131,17 @@ test('panel requests reach the installed backend and preserve scope and saved se
     assert.deepEqual(cleanup.report.errors, []);
     assert.deepEqual(await fs.readdir(path.join(userDir, 'chats', 'Alice')), ['first.jsonl']);
     assert.equal((await postBackend('sync', {})).report.downloadedCount, 0);
+    assert.equal(server.info.deviceDeletion, true);
+    await writeFileAtomic(path.join(userDir, 'characters', 'Alice.png'), 'mock');
+    await fs.unlink(path.join(userDir, 'chats', 'Alice', 'first.jsonl'));
+    const deletion = await syncBackend(server, settings, {});
+    assert.equal(deletion.noticesSent, 1);
+    const ignored = await postBackend('ignored', { operation: 'list', settings });
+    assert.deepEqual(ignored.report.rows.map(row => row.key), [key]);
+    assert.equal((await syncBackend(server, settings, { pullOnly: true })).downloadedCount, 0);
+    const restored = await postBackend('ignored', { operation: 'restore', settings, choices: ignored.report.rows });
+    assert.equal(restored.report.restored, 1);
+    assert.equal((await syncBackend(server, settings, { pullOnly: true })).downloadedCount, 1);
 });
 
 test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and worlds', async () => {

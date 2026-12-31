@@ -27,6 +27,9 @@ export async function syncBackend(serverPlugin, settings, { dryRun, filterKeys, 
     if (!serverPlugin.info?.reviewSync) {
         throw new Error('后端不支持差异确认，请更新后端至 0.5.0 或更高版本并重启酒馆。');
     }
+    if (!serverPlugin.info?.deviceDeletion) {
+        throw new Error('后端不支持按设备管理删除，请更新后端至 0.7.0 或更高版本并重启酒馆。');
+    }
     const data = await postBackend('sync', { settings, dryRun, filterKeys, pullOnly, decisions, inspect });
     if (!data.ok || !data.report) throw new Error(data.error || '后端未返回同步结果');
     return data.report;

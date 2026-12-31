@@ -201,7 +201,7 @@ export class StFrontendAdapter {
 
     /**
      * Enumerate local character cards, solo chats, groups, group chats, and world info books.
-     * @param {{ strict?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
+     * @param {{ strict?: boolean, simple?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }} [opts]
      * @returns {Promise<import('../core/sync-engine.js').LocalItemDescriptor[]>}
      */
     async listItems(opts = {}) {
@@ -244,7 +244,7 @@ export class StFrontendAdapter {
                 try {
                     const res = await postJson('/api/characters/chats', {
                         avatar_url: ch.avatar,
-                        simple: Boolean(opts.strict),
+                        simple: Boolean(opts.simple),
                     });
                     if (Array.isArray(res)) chatList = res;
                     else if (opts.strict && !res?.error) throw new Error('读取聊天列表失败');
@@ -284,7 +284,9 @@ export class StFrontendAdapter {
             try {
                 const res = await postJson('/api/groups/all', {});
                 if (Array.isArray(res)) groups = res;
-            } catch {
+                else if (opts.strict) throw new Error('无法获取群聊列表，已停止同步。');
+            } catch (err) {
+                if (opts.strict) throw err;
                 groups = [];
             }
 

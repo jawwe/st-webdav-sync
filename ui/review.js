@@ -1,13 +1,17 @@
 import { formatBytes } from '../core/protocol.js';
 
 const labels = {
+    notify: '本机已删除', 'deletion-request': '其他设备已删除',
     push: '待上传', pull: '待下载', conflict: '双方冲突', 'missing-character': '缺少角色卡',
     'delete-remote': '本地已删除', 'delete-local': '云端已删除',
 };
-const choices = { skip: '本次跳过', local: '保留本地', remote: '保留云端', both: '保留两份', delete: '同步删除' };
+const choices = {
+    notify: '通知其他设备并在本机忽略', continue: '保留并继续同步', private: '仅本机保留', follow: '跟随删除',
+    skip: '本次跳过', local: '保留本地', remote: '保留云端', both: '保留两份', delete: '同步删除' };
 
 export function defaultChoice(row) {
     if (row.copy) return 'skip';
+    if (row.action === 'notify') return 'notify';
     return row.action === 'push' ? 'local' : row.action === 'pull' ? 'remote' : 'skip';
 }
 
@@ -27,6 +31,56 @@ function add(parent, tag, text = '', cls = '') {
     el.className = cls;
     parent.append(el);
     return el;
+}
+
+export function manageIgnored({ deviceId, rows }) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'stws-review';
+    dialog.setAttribute('aria-label', '已忽略的聊天');
+    dialog.innerHTML = `
+        <header><strong>已忽略的聊天</strong><p></p>
+        <input type="search" class="text_pole" placeholder="搜索聊天" aria-label="搜索已忽略聊天"></header>
+        <section></section>
+        <footer><div data-count></div><button type="button" class="menu_button" data-cancel>关闭</button>
+        <button type="button" class="menu_button" data-apply disabled>恢复同步</button></footer>`;
+    const list = dialog.querySelector('section');
+    const search = dialog.querySelector('input');
+    const apply = dialog.querySelector('[data-apply]');
+    dialog.querySelector('p').textContent = `当前设备：${deviceId}。恢复后，下次同步重新比对。若两边进度不同，请手动选择。其他设备的设置不变。`;
+    const reasons = { origin: '本机主动删除', private: '仅本机保留', follow: '跟随删除' };
+    const selected = new Set();
+    let result = null;
+    const render = () => {
+        list.replaceChildren();
+        for (const row of rows) {
+            if (!row.label.toLowerCase().includes(search.value.trim().toLowerCase())) continue;
+            const label = add(list, 'label', '', 'stws-cleanup-option');
+            const box = add(label, 'input');
+            box.type = 'checkbox';
+            box.checked = selected.has(row);
+            const details = add(label, 'div');
+            add(details, 'b', row.label);
+            add(details, 'div', `${reasons[row.mode]} · ${new Date(row.at).toLocaleString()} · 云端 ${row.messages ?? 0} 条消息`);
+            box.onchange = () => {
+                if (box.checked) selected.add(row);
+                else selected.delete(row);
+                apply.disabled = !selected.size;
+                apply.textContent = `恢复同步（${selected.size}）`;
+            };
+        }
+        if (!list.childElementCount) add(list, 'p', rows.length ? '未找到匹配的聊天。' : '本设备没有已忽略的聊天。');
+        dialog.querySelector('[data-count]').textContent = `共 ${rows.length} 项`;
+    };
+    search.oninput = render;
+    dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+    apply.onclick = () => {
+        result = [...selected].map(({ key, mode, noticeId }) => ({ key, mode, noticeId }));
+        dialog.close();
+    };
+    render();
+    document.body.append(dialog);
+    dialog.showModal();
+    return new Promise(resolve => dialog.addEventListener('close', () => { dialog.remove(); resolve(result); }, { once: true }));
 }
 
 export function reviewDuplicates(groups, activeKey) {
@@ -121,7 +175,7 @@ export function reviewDuplicates(groups, activeKey) {
     return new Promise(resolve => dialog.addEventListener('close', () => { dialog.remove(); resolve(result); }, { once: true }));
 }
 
-export function reviewChanges(actions, inspect) {
+export function reviewChanges(actions, inspect, activeKey = null) {
     const dialog = document.createElement('dialog');
     dialog.className = 'stws-review';
     dialog.setAttribute('aria-label', '同步差异清单');
@@ -131,7 +185,7 @@ export function reviewChanges(actions, inspect) {
             <div class="stws-review-bar">
                 <input type="search" class="text_pole" placeholder="搜索角色、聊天或文件名" aria-label="搜索差异">
                 <select class="text_pole" aria-label="筛选差异">
-                    <option value="all">全部差异</option><option value="conflict">仅冲突</option>
+                    <option value="all">全部差异</option><option value="notices">删除通知</option><option value="conflict">仅冲突</option>
                     <option value="copy">历史副本</option><option value="push">待上传</option>
                     <option value="pull">待下载</option><option value="skip">已跳过</option>
                 </select>
@@ -151,28 +205,32 @@ export function reviewChanges(actions, inspect) {
     const search = find('input');
     const filter = find('select');
     const apply = find('[data-apply]');
+    const priority = item => item.notice ? 3 : item.action === 'notify' ? 2 : Number(item.action === 'conflict');
     const rows = actions.map(item => ({ item, choice: defaultChoice(item) }))
-        .sort((a, b) => Number(b.item.action === 'conflict') - Number(a.item.action === 'conflict'));
+        .sort((a, b) => priority(b.item) - priority(a.item));
     const limit = 30;
     let page = 0;
     let result = null;
     let inspecting = 0;
     const totals = () => {
-        const n = { local: 0, remote: 0, both: 0, delete: 0, skip: 0 };
+        const n = { notify: 0, continue: 0, private: 0, follow: 0, local: 0, remote: 0, both: 0, delete: 0, skip: 0 };
         let overwrite = 0;
         for (const { choice, item } of rows) {
             n[choice]++;
             if ((choice === 'local' && item.remote) || (choice === 'remote' && item.local)) overwrite++;
         }
         const selected = rows.length - n.skip;
-        find('[data-count]').textContent = `全部页共 ${rows.length} 项 · 上传 ${n.local} · 下载 ${n.remote} · 保留两份 ${n.both} · 跳过 ${n.skip}（覆盖 ${overwrite}，删除 ${n.delete}）`;
+        find('[data-count]').textContent = `全部页共 ${rows.length} 项 · 上传 ${n.local} · 下载 ${n.remote} · 保留两份 ${n.both} · 跳过 ${n.skip}（覆盖 ${overwrite}，删除 ${n.delete + n.follow}）`;
+        if (n.notify || n.continue || n.private || n.follow) {
+            find('[data-count]').textContent += ` · 发通知 ${n.notify} · 继续同步 ${n.continue} · 仅本机 ${n.private} · 跟随删除 ${n.follow}`;
+        }
         apply.textContent = `确认同步 ${selected} 项`;
         apply.disabled = !selected || inspecting > 0;
     };
     function render() {
         const query = search.value.trim().toLowerCase();
         const shown = rows.filter(({ item, choice }) => item.label.toLowerCase().includes(query)
-            && (filter.value === 'all' || item.action === filter.value || (filter.value === 'copy' && item.copy)
+            && (filter.value === 'all' || (filter.value === 'notices' && priority(item) >= 2) || item.action === filter.value || (filter.value === 'copy' && item.copy)
                 || (filter.value === 'skip' && choice === 'skip')));
         const pages = Math.max(1, Math.ceil(shown.length / limit));
         page = Math.min(page, pages - 1);
@@ -189,12 +247,25 @@ export function reviewChanges(actions, inspect) {
             add(head, 'b', item.label);
             add(head, 'span', (item.copy ? '历史副本 · ' : '') + labels[item.action],
                 item.action === 'conflict' ? 'stws-warn' : 'stws-muted');
+            if (item.notice) {
+                add(card, 'div', `删除设备：${item.notice.device} · ${new Date(item.notice.at).toLocaleString()}`, 'stws-warn');
+                add(card, 'div', '仅本机保留会停止上传和下载。跟随删除只删除本机聊天并忽略它，云端内容保留。');
+                if (item.key === activeKey) add(card, 'div', '要跟随删除，请先切换到其他聊天。', 'stws-warn');
+            } else if (item.action === 'notify') {
+                add(card, 'div', '发出通知后本机不再下载此聊天，云端保留，其他设备自行决定。');
+            }
             add(card, 'div', '本地　' + summary(item.local));
             add(card, 'div', '云端　' + summary(item.remote));
             const bar = add(card, 'div', '', 'stws-review-bar');
             const select = add(bar, 'select', '', 'text_pole');
             select.setAttribute('aria-label', item.label);
-            for (const key of ['skip', ...item.choices]) add(select, 'option', choices[key]).value = key;
+            for (const key of ['skip', ...item.choices]) {
+                const text = item.notice && key === 'skip' ? '暂不处理'
+                    : item.action === 'notify' && key === 'remote' ? '从云端恢复到本机' : choices[key];
+                const option = add(select, 'option', text);
+                option.value = key;
+                option.disabled = key === 'follow' && item.key === activeKey;
+            }
             select.value = row.choice;
             select.disabled = !item.choices.length;
             select.onchange = () => { row.choice = select.value; totals(); };
@@ -240,8 +311,10 @@ export function reviewChanges(actions, inspect) {
     find('[data-reset]').onclick = () => { for (const row of rows) row.choice = defaultChoice(row.item); render(); };
     find('[data-cancel]').onclick = () => dialog.close();
     apply.onclick = () => {
+        const deletes = rows.filter(r => r.choice === 'follow' && r.item.local);
+        if (deletes.length && !globalThis.confirm(`确认永久删除本机的 ${deletes.length} 份聊天并忽略后续更新？云端仍保留。\n${deletes.map(r => r.item.label).join('\n')}`)) return;
         result = rows.filter(row => row.choice !== 'skip').map(({ item, choice }) => ({
-            key: item.key, action: item.action, localHash: item.localHash, remoteHash: item.remoteHash, choice,
+            key: item.key, action: item.action, localHash: item.localHash, remoteHash: item.remoteHash, noticeId: item.notice?.id, choice,
         }));
         dialog.close();
     };

@@ -435,10 +435,128 @@ test('safe delete prevents silent remote deletion and missing characters are rep
     // Delete Alice locally on A -> safeDelete skips erasing remote
     devA.items.delete(aliceKey);
     const rA2 = await engineA.sync();
-    assert.equal(rA2.counts.deleteRemote, 1);
-    assert.equal(rA2.remoteDeletedSkipped.length, 1);
+    assert.equal(rA2.noticesSent, 1);
+    assert.equal(rA2.counts.deleteRemote, 0);
     const rB2 = await engineB.sync();
+    assert.equal(rB2.pendingReview, 1);
     assert.ok(devB.items.has(aliceKey), 'Alice chat should still exist on B under safeDelete');
+});
+
+async function deletionFixture() {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const c = cleanupDevice(dav, 'C');
+    const key = a.add('story', ['hi', 'go']);
+    await a.engine.sync();
+    await b.engine.sync();
+    await c.engine.sync();
+    a.items.delete(key);
+    const preview = await a.engine.sync({ dryRun: true });
+    assert.equal(defaultChoice(preview.actions[0]), 'notify');
+    assert.equal((await a.engine.sync({ pullOnly: true })).noticesSent, 0);
+    assert.equal((await a.engine.sync()).noticesSent, 1);
+    const [request] = (await b.engine.sync({ dryRun: true })).actions;
+    assert.equal(request.notice.device, 'A');
+    assert.equal(defaultChoice(request), 'skip');
+    assert.deepEqual(request.choices, ['continue', 'private', 'follow']);
+    const answer = (device, choice) => device.engine.sync({ decisions: [{
+        ...request, noticeId: request.notice.id, choice,
+    }] });
+    return { a, b, c, dav, key, answer };
+}
+
+test('B continues, C stays private, A ignores new progress until restored', async () => {
+    const { a, b, c, key, answer } = await deletionFixture();
+    assert.equal((await b.engine.sync({ pullOnly: true })).pendingReview, 1);
+    await answer(b, 'continue');
+    await answer(c, 'private');
+    c.add('story', ['hi', 'go', 'private turn']);
+    assert.equal((await c.engine.sync()).uploadedCount, 0);
+    b.add('story', ['hi', 'go', 'public turn']);
+    assert.equal((await b.engine.sync()).uploadedCount, 1);
+    assert.equal((await c.engine.sync({ dryRun: true })).actions.length, 0);
+    assert.match(c.items.get(key).content, /private turn/);
+    await a.stateStore.removeMany([key]);
+    assert.equal((await a.engine.sync()).downloadedCount, 0);
+    assert.ok(!a.items.has(key));
+    const { rows } = await a.engine.ignoredChats();
+    assert.equal(rows[0].mode, 'origin');
+    assert.equal((await b.engine.ignoredChats()).rows.length, 0);
+    await a.engine.ignoredChats(rows);
+    assert.equal((await a.engine.sync()).downloadedCount, 1);
+    assert.match(a.items.get(key).content, /public turn/);
+    const privateRows = (await c.engine.ignoredChats()).rows;
+    assert.equal(privateRows[0].mode, 'private');
+    await c.engine.ignoredChats(privateRows);
+    assert.equal((await c.engine.sync({ dryRun: true })).actions[0].action, 'conflict');
+});
+
+test('follow deletes only B and restores from cloud without publishing a new deletion', async () => {
+    const { a, b, c, key, answer } = await deletionFixture();
+    assert.equal((await answer(b, 'follow')).noticesHandled, 1);
+    assert.ok(!b.items.has(key));
+    assert.equal((await b.engine.sync()).downloadedCount, 0);
+    assert.equal((await c.engine.sync()).pendingReview, 1);
+    assert.ok(c.items.has(key));
+    const { rows } = await b.engine.ignoredChats();
+    assert.equal(rows[0].mode, 'follow');
+    await b.engine.ignoredChats(rows);
+    await assert.rejects(b.engine.ignoredChats(rows), /已变化/);
+    assert.equal((await b.engine.sync()).downloadedCount, 1);
+    assert.equal((await a.engine.sync()).downloadedCount, 0);
+});
+
+test('restoring from another transport invalidates an old baseline for the same device', async () => {
+    const { a, dav, key } = await deletionFixture();
+    const browser = cleanupDevice(dav, 'A');
+    await browser.engine.ignoredChats((await browser.engine.ignoredChats()).rows);
+    const pulled = await a.engine.sync();
+    assert.equal(pulled.downloadedCount, 1);
+    assert.equal(pulled.noticesSent, 0);
+    a.items.delete(key);
+    assert.equal((await a.engine.sync()).noticesSent, 1);
+});
+
+test('group chat deletion is advisory even with legacy safe deletion switched off', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    a.engine.options.safeDelete = false;
+    b.engine.options.safeDelete = false;
+    const key = a.setItem(ENTITY_TYPES.GROUP_CHAT, { chatId: 'group-log' }, '{"mes":"test"}');
+    await a.engine.sync();
+    await b.engine.sync();
+    a.items.delete(key);
+    const [deletion] = (await a.engine.sync({ dryRun: true })).actions;
+    await a.engine.sync({ decisions: [{ ...deletion, choice: 'notify' }] });
+    assert.equal((await b.engine.sync()).pendingReview, 1);
+    assert.ok(b.items.has(key));
+    assert.equal((await a.engine.ignoredChats()).rows[0].key, key);
+});
+
+test('stale or uncommitted follow decisions never delete the local file', async () => {
+    const { b, c, dav, key, answer } = await deletionFixture();
+    b.add('story', ['hi', 'go', 'changed']);
+    await assert.rejects(answer(b, 'follow'), /重新比对/);
+    dav.setFailPutAfter(0);
+    await assert.rejects(answer(c, 'follow'));
+    assert.ok(c.items.has(key));
+    assert.ok(b.items.has(key));
+});
+
+test('new remote progress cannot undo local deletion, and later notifications respect previous ignores', async () => {
+    const { a, b, c, key, answer } = await deletionFixture();
+    await answer(c, 'continue');
+    await answer(b, 'continue');
+    b.items.delete(key);
+    c.add('story', ['hi', 'go', 'later']);
+    await c.engine.sync();
+    assert.equal((await b.engine.sync()).noticesSent, 1);
+    assert.equal((await a.engine.sync({ dryRun: true })).actions.length, 0);
+    const [next] = (await c.engine.sync({ dryRun: true })).actions;
+    assert.equal(next.notice.device, 'B');
+    assert.equal((await a.engine.ignoredChats()).rows.length, 1);
 });
 
 test('mid-sync 503 rate limit saves checkpoint and resumes without re-uploading completed blobs', async () => {

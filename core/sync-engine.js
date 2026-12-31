@@ -66,7 +66,7 @@ export class SyncLockError extends Error {
 
 /**
  * @typedef {object} SyncAction
- * @property {'push' | 'pull' | 'conflict' | 'delete-remote' | 'delete-local' | 'missing-character' | 'noop'} action
+ * @property {'push' | 'pull' | 'conflict' | 'delete-remote' | 'delete-local' | 'notify' | 'deletion-request' | 'missing-character' | 'noop'} action
  * @property {string} key
  * @property {import('./protocol.js').EntityType} type
  * @property {Record<string, any>} meta
@@ -96,13 +96,16 @@ function countActions(actions) {
         push: 0,
         pull: 0,
         conflict: 0,
+        notify: 0, requests: 0,
         deleteRemote: 0,
         deleteLocal: 0,
         missingCharacter: 0,
         noop: 0,
     };
     for (const a of actions) {
-        if (a.action === 'push') counts.push++;
+        if (a.action === 'notify') counts.notify++;
+        else if (a.action === 'deletion-request') counts.requests++;
+        else if (a.action === 'push') counts.push++;
         else if (a.action === 'pull') counts.pull++;
         else if (a.action === 'conflict') counts.conflict++;
         else if (a.action === 'delete-remote') counts.deleteRemote++;
@@ -117,12 +120,37 @@ function isCopy(item) {
     return /\[conflict-\d{8}-\d{6}\](?:\.png)?$/i.test(safeLabel(item.meta));
 }
 
+// A deletion notice is advisory. The blob stays live for devices that keep syncing.
+function isChat(type) {
+    return type === ENTITY_TYPES.CHAT || type === ENTITY_TYPES.GROUP_CHAT;
+}
+
+function deviceChoice(entry, deviceId) {
+    const choices = entry?.deleteNotice?.choices;
+    return choices && Object.hasOwn(choices, deviceId) ? choices[deviceId] : null;
+}
+
+function ignored(choice) {
+    return ['origin', 'private', 'follow'].includes(choice?.mode);
+}
+
+function noticeInfo(entry) {
+    const notice = entry?.deleteNotice;
+    return notice ? { id: notice.id, device: notice.device, at: notice.at } : undefined;
+}
+
 function describeChange(item, safeDelete) {
     const { key, type, action, localItem, remoteEntry, localHash, localContent } = item;
     const chat = type === ENTITY_TYPES.CHAT || type === ENTITY_TYPES.GROUP_CHAT;
     const remoteHash = remoteEntry && !remoteEntry.deleted ? remoteEntry.sha256 : null;
     const choices = [];
-    if (action !== 'missing-character') {
+    if (action === 'notify') {
+        choices.push('notify', 'remote');
+    } else if (action === 'deletion-request') {
+        choices.push('continue');
+        if (localHash) choices.push('private');
+        choices.push('follow');
+    } else if (action !== 'missing-character') {
         if (localHash) choices.push('local');
         if (remoteHash) choices.push('remote');
         if (localHash && remoteHash) choices.push('both');
@@ -131,6 +159,7 @@ function describeChange(item, safeDelete) {
     return {
         key, type, action, label: safeLabel(item.meta), localHash, remoteHash, choices,
         copy: isCopy(item),
+        notice: action === 'deletion-request' ? noticeInfo(remoteEntry) : undefined,
         local: localItem ? {
             mtime: localItem.mtime,
             size: localContent === null ? localItem.size : toUint8Array(localContent).byteLength,
@@ -164,11 +193,12 @@ function reviewedQueue(actions, decisions, safeDelete) {
         byKey.delete(item.key);
         const change = describeChange(item, safeDelete);
         if (change.localHash !== decision.localHash || change.remoteHash !== decision.remoteHash
+            || change.notice?.id !== decision.noticeId
             || change.action !== decision.action || !change.choices.includes(decision.choice)) {
             throw new Error(`记录已变化或选择无效，请重新比对：${change.label}`);
         }
-        const action = { local: 'push', remote: 'pull', both: 'conflict', delete: item.action }[decision.choice];
-        return { ...item, action };
+        const action = { local: 'push', remote: 'pull', both: 'conflict' }[decision.choice] || item.action;
+        return { ...item, action, choice: decision.choice };
     });
 }
 
@@ -208,7 +238,7 @@ export class SyncEngine {
      * @param {{
      *   webdav: import('./webdav.js').WebDavClient,
      *   localAdapter: {
-     *     listItems: (opts?: { strict?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
+     *     listItems: (opts?: { strict?: boolean, simple?: boolean, includeCharacters?: boolean, includeChats?: boolean, includeGroups?: boolean, includeWorlds?: boolean }) => Promise<LocalItemDescriptor[]>,
      *     readItem: (item: LocalItemDescriptor) => Promise<string | Uint8Array>,
      *     writeItem: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }, content: string | Uint8Array) => Promise<LocalItemDescriptor | void>,
      *     deleteItem?: (entry: { key: string, type: import('./protocol.js').EntityType, meta: Record<string, any> }) => Promise<void>,
@@ -345,6 +375,40 @@ export class SyncEngine {
         await this.webdav.deleteFile(LOCK_FILE).catch(() => {});
     }
 
+    // Store choices in the WebDAV manifest so browser, server and scheduler agree,
+    // even after the local incremental cache is cleared or the transport changes.
+    async ignoredChats(restore) {
+        const deviceId = this.options.deviceId;
+        if (restore !== undefined && (!Array.isArray(restore) || !restore.length)) throw new Error('未选择聊天');
+        if (restore) await this._acquireLock(false);
+        try {
+            const manifest = await this._fetchManifest(true);
+            const rows = [];
+            for (const [key, entry] of Object.entries(manifest.entries)) {
+                const choice = deviceChoice(entry, deviceId);
+                if (!isChat(entry.type) || entry.deleted || !ignored(choice)) continue;
+                rows.push({ key, label: safeLabel(entry.meta), mode: choice.mode, at: choice.at,
+                    noticeId: entry.deleteNotice.id, messages: entry.msgCount });
+            }
+            if (!restore) return { deviceId, rows };
+            const byKey = new Map(rows.map(row => [row.key, row]));
+            for (const { key, noticeId, mode } of restore) {
+                const row = byKey.get(key);
+                if (!row || row.noticeId !== noticeId || row.mode !== mode) throw new Error('忽略记录已变化，请重新打开列表。');
+                byKey.delete(key);
+                const at = new Date().toISOString();
+                manifest.entries[key].deleteNotice.choices[deviceId] = { mode: 'continue', at, resetId: noticeId + ':' + at };
+            }
+            // Missing files must download again, and divergent local-only files must
+            // pass through normal conflict review instead of overwriting either side.
+            await this.stateStore.removeMany(restore.map(row => row.key));
+            await this._saveManifest(manifest);
+            return { deviceId, restored: restore.length };
+        } finally {
+            if (restore) await this._releaseLock();
+        }
+    }
+
     async _readCleanupBlob(entry) {
         if (!/^blobs\/c_[A-Za-z0-9_]+\.jsonl\.gz$/.test(entry.blobPath)) throw new Error('聊天文件路径异常，已停止清理。');
         const bytes = await this.webdav.getBytes(entry.blobPath);
@@ -356,11 +420,13 @@ export class SyncEngine {
 
     async _duplicateGroups(manifest, keys) {
         const items = await this.localAdapter.listItems({
-            includeCharacters: false, includeChats: true, includeGroups: false, includeWorlds: false, strict: true,
+            includeCharacters: false, includeChats: true, includeGroups: false, includeWorlds: false, strict: true, simple: true,
         });
         const byCharacter = new Map();
         const add = (key, entry, side) => {
             if (entry.type !== ENTITY_TYPES.CHAT || (keys && !keys.has(key))) return;
+            const cloud = manifest.entries[key];
+            if (cloud?.deleteNotice && deviceChoice(cloud, this.options.deviceId)?.mode !== 'continue') return;
             const { characterDir, chatName } = entry.meta;
             if (![characterDir, chatName].every(s => typeof s === 'string' && s && !/[\\/\0]/.test(s) && s !== '.' && s !== '..')
                 || makeLogicalKey(ENTITY_TYPES.CHAT, entry.meta) !== key || key !== entry.key) {
@@ -481,7 +547,7 @@ export class SyncEngine {
                 if (localHash !== hash && serializeJsonl(parseJsonl(saved)) !== serializeJsonl(parseJsonl(text))) {
                     throw new Error('保留项写入校验失败，已停止清理。');
                 }
-                manifest.entries[key] = { ...entry, cleanupRejected: [...(entry.cleanupRejected || []), ...discarded] };
+                manifest.entries[key] = { ...entry, deleteNotice: manifest.entries[key]?.deleteNotice, cleanupRejected: [...(entry.cleanupRejected || []), ...discarded] };
                 baselines[key] = { key, type, baseHash: entry.sha256, localHash, quickSig: local?.quickSig || '',
                     blobPath: entry.blobPath, msgCount: keep.messages, mtime: local?.mtime || Date.now(), lastSyncAt: now };
                 for (const v of other) {
@@ -551,6 +617,7 @@ export class SyncEngine {
         const manifest = opts.manifest || await this._fetchManifest();
         const baselines = await this.stateStore.getAll();
         const localItems = await this.localAdapter.listItems({
+            strict: true,
             includeCharacters: this.options.includeCharacters,
             includeChats: this.options.includeChats,
             includeGroups: this.options.includeGroups,
@@ -610,10 +677,14 @@ export class SyncEngine {
             const key = keyList[i];
             const localItem = localMap.get(key) || null;
             const remoteEntry = manifest.entries[key] || null;
-            const baseRecord = baselines[key] || null;
+            let baseRecord = baselines[key] || null;
             const type = localItem?.type || remoteEntry?.type || baseRecord?.type;
             if (!type) continue;
             const meta = localItem?.meta || remoteEntry?.meta || {};
+            const response = deviceChoice(remoteEntry, this.options.deviceId);
+            if (isChat(type) && ignored(response)) continue;
+            // An unignore can originate in a different transport with its own baseline store.
+            if (response?.resetId && baseRecord?.resetId !== response.resetId) baseRecord = null;
 
             /** @type {string | null} */
             let localHash = null;
@@ -636,7 +707,17 @@ export class SyncEngine {
             /** @type {SyncAction['action']} */
             let action = 'noop';
 
-            if (localHash && remoteEntry?.cleanup && remoteDeleted) {
+            if (isChat(type) && remoteHash && remoteEntry.deleteNotice && !response) {
+                action = 'deletion-request';
+            } else if (isChat(type) && !localHash && remoteHash && baseHash) {
+                // The remote may have advanced after the local deletion. Never silently pull it back.
+                if (type === ENTITY_TYPES.CHAT && availableChars && !availableChars.has(meta.characterDir)) {
+                    action = 'missing-character';
+                    missingCharacters.add(meta.characterDir);
+                } else {
+                    action = 'notify';
+                }
+            } else if (localHash && remoteEntry?.cleanup && remoteDeleted) {
                 // A stale device must not recreate a retired chat even without a baseline.
                 action = remoteEntry.cleanupRejected?.includes(localHash) ? 'noop' : 'conflict';
             } else if (localHash && remoteHash && remoteHash !== localHash && remoteEntry.cleanupRejected?.includes(localHash)) {
@@ -782,6 +863,8 @@ export class SyncEngine {
         const report = {
             dryRun: false,
             pendingReview: 0,
+            noticesSent: 0,
+            noticesHandled: 0,
             partial: false,
             rateLimited: false,
             startedAt,
@@ -813,6 +896,7 @@ export class SyncEngine {
         const pendingBaselines = {};
         /** @type {string[]} */
         const pendingRemovedBaselines = [];
+        const followDeletes = [];
         let opsSinceCheckpoint = 0;
 
         try {
@@ -847,7 +931,8 @@ export class SyncEngine {
 
             const workQueue = selected ?? plan.actions.filter((a) => {
                 if (a.action === 'noop' || a.action === 'missing-character') return false;
-                if (a.action === 'conflict' || isCopy(a)) {
+                if (a.action === 'conflict' || a.action === 'deletion-request'
+                    || (pullOnly && a.action === 'notify') || isCopy(a)) {
                     report.pendingReview++;
                     return false;
                 }
@@ -892,7 +977,23 @@ export class SyncEngine {
                     report.remoteTraffic = /** @type {any} */ (manifest).traffic || report.remoteTraffic;
                     manifestDirty = false;
                 }
+                // Do not erase a chat until WebDAV accepted this device's explicit answer.
+                for (const item of followDeletes.splice(0)) {
+                    try {
+                        if (await sha256Hex(await this.localAdapter.readItem(item.localItem)) !== item.localHash) {
+                            throw new Error('聊天已变化，已保留文件');
+                        }
+                        await this.localAdapter.deleteItem(item.localItem);
+                        report.updatedLocalKeys.push(item.key);
+                    } catch (err) {
+                        report.errors.push({ key: item.key, message: `本机已忽略但未删除：${err.message}` });
+                    }
+                }
                 if (Object.keys(pendingBaselines).length > 0) {
+                    for (const [key, baseline] of Object.entries(pendingBaselines)) {
+                        const resetId = deviceChoice(manifest.entries[key], this.options.deviceId)?.resetId;
+                        if (resetId) baseline.resetId = resetId;
+                    }
                     await this.stateStore.setMany({ ...pendingBaselines });
                     for (const k of Object.keys(pendingBaselines)) delete pendingBaselines[k];
                 }
@@ -935,6 +1036,7 @@ export class SyncEngine {
                     updatedBy: this.options.deviceId,
                     deleted: false,
                     cleanupRejected: existingEntry?.cleanupRejected,
+                    deleteNotice: existingEntry?.deleteNotice,
                 };
                 manifestDirty = true;
                 report.uploadedCount++;
@@ -985,7 +1087,40 @@ export class SyncEngine {
 
                 let currentCompleted = false;
                 try {
-                    if (item.action === 'push') {
+                    if (item.action === 'notify') {
+                        const at = new Date().toISOString();
+                        const device = this.options.deviceId;
+                        const previous = item.remoteEntry.deleteNotice;
+                        const choices = Object.fromEntries(Object.entries(previous?.choices || {}).filter(([, c]) => ignored(c)));
+                        const id = await sha256Hex(JSON.stringify([device, at, item.key, previous?.id]));
+                        item.remoteEntry.deleteNotice = { id, device, at, choices: { ...choices, [device]: { mode: 'origin', at } } };
+                        manifestDirty = true;
+                        report.noticesSent++;
+                        opsSinceCheckpoint++;
+                    } else if (item.action === 'deletion-request') {
+                        const notice = item.remoteEntry.deleteNotice;
+                        const mode = item.choice;
+                        if (mode === 'follow' && item.localItem) {
+                            if (!this.localAdapter.deleteItem) throw new Error('本机不支持删除聊天。');
+                            if (await sha256Hex(await this.localAdapter.readItem(item.localItem)) !== item.localHash) {
+                                throw new Error('聊天已变化，已取消删除，请重新比对。');
+                            }
+                            followDeletes.push(item);
+                        }
+                        if (mode === 'follow' || (mode === 'continue' && !item.localItem)) pendingRemovedBaselines.push(item.key);
+                        if (mode === 'continue' && item.localHash === item.remoteEntry.sha256) {
+                            pendingBaselines[item.key] = {
+                                key: item.key, type: item.type, baseHash: item.localHash, localHash: item.localHash,
+                                quickSig: item.localItem.quickSig, blobPath: item.remoteEntry.blobPath,
+                                mtime: item.localItem.mtime || Date.now(), msgCount: item.remoteEntry.msgCount || 0,
+                                lastSyncAt: new Date().toISOString(),
+                            };
+                        }
+                        notice.choices = { ...notice.choices, [this.options.deviceId]: { mode, at: new Date().toISOString() } };
+                        manifestDirty = true;
+                        report.noticesHandled++;
+                        opsSinceCheckpoint++;
+                    } else if (item.action === 'push') {
                         const content = item.localContent !== null
                             ? item.localContent
                             : await this.localAdapter.readItem(/** @type {LocalItemDescriptor} */ (item.localItem));
@@ -1091,19 +1226,12 @@ export class SyncEngine {
             if (!report.rateLimited) {
                 await flushCheckpoint();
             } else if (manifestDirty) {
-                // Attempt saving manifest checkpoint even after rate limit hit; ignore if still blocked.
+                // Retry the same commit path so confirmed local deletions only run
+                // after the corresponding device choices have reached WebDAV.
                 try {
-                    const curUp = this.webdav.bytesUploaded || 0;
-                    const curDown = this.webdav.bytesDownloaded || 0;
-                    await this._saveManifest(manifest, {
-                        upDelta: Math.max(0, curUp - lastAccountedUpBytes),
-                        downDelta: Math.max(0, curDown - lastAccountedDownBytes),
-                    });
-                    lastAccountedUpBytes = curUp;
-                    lastAccountedDownBytes = curDown;
-                    report.remoteTraffic = /** @type {any} */ (manifest).traffic || report.remoteTraffic;
+                    await flushCheckpoint();
                 } catch {
-                    // Already persisted local baselines; remote manifest will catch up safely on next run.
+                    // Leave files untouched if the manifest is still rate-limited.
                 }
             }
         } finally {
@@ -1125,7 +1253,7 @@ export class SyncEngine {
             if (typeof this.stateStore.appendLog === 'function') {
                 await this.stateStore.appendLog({
                     ...report,
-                    summary: `↑${report.uploadedCount} ↓${report.downloadedCount} 冲突${report.conflictCount} 错${report.errors.length} 待确认${report.pendingReview}`,
+                    summary: `↑${report.uploadedCount} ↓${report.downloadedCount} 冲突${report.conflictCount} 错${report.errors.length} 待确认${report.pendingReview} 删除通知${report.noticesSent} 已处理${report.noticesHandled}`,
                 }).catch(() => {});
             }
         }

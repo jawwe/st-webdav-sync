@@ -125,7 +125,7 @@ function createWebDav(overrides = {}) {
 
 /**
  * Execute a server-side sync run with concurrency guard.
- * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, decisions?: any[], inspect?: boolean, cleanup?: boolean, choices?: any[], userDataDir?: string }} [opts]
+ * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, decisions?: any[], inspect?: boolean, cleanup?: boolean, ignored?: boolean, choices?: any[], userDataDir?: string }} [opts]
  */
 async function runSync(opts = {}, active = config) {
     if (running) {
@@ -156,6 +156,7 @@ async function runSync(opts = {}, active = config) {
             },
         });
 
+        if (opts.ignored) return await engine.ignoredChats(opts.choices);
         const report = opts.cleanup ? await engine.cleanupChats(opts.choices) : await engine.sync({
             dryRun: Boolean(opts.dryRun),
             forceUnlock: Boolean(opts.forceUnlock),
@@ -211,6 +212,7 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
             scopedSync: true,
             reviewSync: true,
             cleanupChats: true,
+            deviceDeletion: true,
             updateStatus,
             version: EXTENSION_VERSION,
             platform: process.platform,
@@ -259,6 +261,22 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
             res.json(diag);
         } catch (err) {
             res.status(500).json({ ok: false, error: err?.message || String(err) });
+        }
+    });
+
+    router.post('/ignored', async (req, res) => {
+        try {
+            const { operation, choices, settings } = req.body || {};
+            if (operation !== 'list' && !(operation === 'restore' && Array.isArray(choices) && choices.length)) {
+                return res.status(400).json({ ok: false, error: '忽略记录请求无效' });
+            }
+            const report = await runSync({
+                ignored: true, userDataDir: resolveUserDataDir(req),
+                choices: operation === 'restore' ? choices : undefined,
+            }, mergeConfig(settings || {}));
+            res.json({ ok: true, report });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err.message });
         }
     });
 
