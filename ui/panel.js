@@ -24,6 +24,7 @@ import {
     mergeTrafficStates,
     normalizeTrafficState,
 } from '../core/traffic.js';
+import { reviewChanges } from './review.js';
 import { postBackend, resolveTransport, syncBackend } from './transport.js';
 import { WebDavClient } from '../core/webdav.js';
 import { IndexedDbStateStore, loadLocalPassword, saveLocalPassword } from './indexeddb-state.js';
@@ -54,7 +55,6 @@ export const DEFAULT_SETTINGS = {
     includeChats: true,
     includeGroups: true,
     includeWorlds: true,
-    conflictStrategy: 'keep-both', // 'keep-both' | 'prefer-remote' | 'prefer-local'
     safeDelete: true,
     minIntervalMs: 260,
     autoPullOnStartup: false,
@@ -443,12 +443,8 @@ export async function mountPanel(initialEnv) {
           <b>冲突与限流策略</b>
           <div class="stws-grid-2">
             <div>
-              <label>冲突处理策略</label>
-              <select id="stws_conflict" class="text_pole">
-                <option value="keep-both" ${settings.conflictStrategy === 'keep-both' ? 'selected' : ''}>保留双方副本（推荐）</option>
-                <option value="prefer-remote" ${settings.conflictStrategy === 'prefer-remote' ? 'selected' : ''}>远端优先（本地存副本）</option>
-                <option value="prefer-local" ${settings.conflictStrategy === 'prefer-local' ? 'selected' : ''}>本地优先（远端存副本）</option>
-              </select>
+              <label>差异确认</label>
+              <div class="stws-hint">手动同步前逐项选择。自动同步跳过冲突与已有冲突副本，等待手动确认。</div>
             </div>
             <div>
               <label>请求间隔 ms（防 503 限流）</label>
@@ -746,7 +742,6 @@ export async function mountPanel(initialEnv) {
         settings.includeChats = /** @type {HTMLInputElement} */ ($('#stws_inc_chats')).checked;
         settings.includeGroups = /** @type {HTMLInputElement} */ ($('#stws_inc_groups')).checked;
         settings.includeWorlds = /** @type {HTMLInputElement} */ ($('#stws_inc_worlds')).checked;
-        settings.conflictStrategy = $val('#stws_conflict').value;
         settings.safeDelete = /** @type {HTMLInputElement} */ ($('#stws_safe_delete')).checked;
         settings.minIntervalMs = Math.max(0, Number($val('#stws_interval_ms').value || 260));
         settings.autoPullOnStartup = /** @type {HTMLInputElement} */ ($('#stws_auto_pull')).checked;
@@ -803,6 +798,7 @@ export async function mountPanel(initialEnv) {
         const lines = [];
         if (title) lines.push(`<div class="stws-report-title">${escapeHtml(title)}</div>`);
         lines.push(`<div>${escapeHtml(formatReportSummary(report))}</div>`);
+        if (report.pendingReview) lines.push(`<div class="stws-warn">${report.pendingReview} 项待确认，请点击手动同步查看。</div>`);
         if (report.conflictCopies?.length > 0) {
             lines.push(`<div class="stws-warn">冲突副本已保留：${report.conflictCopies.map((c) => escapeHtml(c.copy)).join('、')}</div>`);
         }
@@ -957,7 +953,6 @@ export async function mountPanel(initialEnv) {
         includeChats: settings.includeChats,
         includeGroups: settings.includeGroups,
         includeWorlds: settings.includeWorlds,
-        conflictStrategy: settings.conflictStrategy,
         safeDelete: settings.safeDelete,
         minIntervalMs: settings.minIntervalMs,
     });
@@ -1075,7 +1070,7 @@ export async function mountPanel(initialEnv) {
         }
     };
 
-    const runSync = async ({ dryRun = false, filterKeys = null, pullOnly = false } = {}) => {
+    const runSync = async ({ dryRun = false, filterKeys = null, pullOnly = false, automatic = false } = {}) => {
         if (isRunning) {
             globalThis.toastr?.warning('同步正在进行中，请稍候。', 'WebDAV Sync');
             return;
@@ -1092,12 +1087,13 @@ export async function mountPanel(initialEnv) {
         try {
             const mode = resolveTransport(settings.proxyMode, env.serverPlugin);
             const password = getEffectivePassword(settings);
-            const options = { dryRun, filterKeys, pullOnly };
+            const interactive = !automatic && !pullOnly;
             const isJgy = settings.providerId === 'jianguoyun';
-            let report;
+            let execute;
             if (mode === 'server') {
                 setProgress(true, 15, '正在通过后端直连 WebDAV...');
-                report = await syncBackend(env.serverPlugin, serverSettings(settings, password), options);
+                const connection = serverSettings(settings, password);
+                execute = options => syncBackend(env.serverPlugin, connection, options);
             } else {
                 const webdav = buildWebDavClient(settings, mode, password);
                 const engine = new SyncEngine({
@@ -1126,12 +1122,43 @@ export async function mountPanel(initialEnv) {
                         },
                     },
                 });
-                report = await engine.sync(options);
+                execute = options => engine.sync(options);
             }
-            if (isJgy && report.traffic) {
+            const rememberTraffic = report => {
+                if (!isJgy || !report.traffic) return;
                 settings.jianguoyunTraffic = report.traffic;
                 renderJianguoyunTraffic();
                 getStContext().saveSettingsDebounced?.();
+            };
+            const run = async options => {
+                const report = await execute(options);
+                rememberTraffic(report);
+                return report;
+            };
+            let report;
+            if (interactive) {
+                const preview = await run({ dryRun: true, filterKeys });
+                renderReport(preview, '差异清单');
+                if (!preview.actions.length) {
+                    setStatus('已是最新', '没有需要同步的变更');
+                    return;
+                }
+                setProgress(false);
+                setStatus('待确认', '请选择需要保留的版本');
+                const decisions = await reviewChanges(preview.actions, async key => {
+                    const result = await run({ dryRun: true, filterKeys: [key], inspect: true });
+                    return result.actions[0];
+                });
+                if (!decisions) {
+                    setStatus('未执行', '已关闭差异清单，未同步任何记录');
+                    return;
+                }
+                dryRun = false;
+                setStatus('同步中...', '正在核对并同步所选记录...');
+                setProgress(true, 10, '正在重新核对差异...');
+                report = await run({ filterKeys, decisions });
+            } else {
+                report = await run({ filterKeys, pullOnly });
             }
 
             let reloadedChat = false;
@@ -1144,7 +1171,10 @@ export async function mountPanel(initialEnv) {
             if (!dryRun) {
                 const trafficText = `消耗流量 ↑${formatBytes(report.trafficUploadedBytes || 0)} / ↓${formatBytes(report.trafficDownloadedBytes || 0)}`;
                 const transferred = report.uploadedCount + report.downloadedCount + report.conflictCount;
-                if (report.rateLimited) {
+                if (report.pendingReview && !report.errors.length && !report.rateLimited) {
+                    setStatus('待确认', `已跳过 ${report.pendingReview} 项，请手动同步查看差异清单。`);
+                    globalThis.toastr?.warning(`已同步 ${transferred} 项，另有 ${report.pendingReview} 项待手动确认。`, 'WebDAV Sync');
+                } else if (report.rateLimited) {
                     globalThis.toastr?.warning(`同步中断（已保存断点，剩余 ${report.remainingCount} 项），${trafficText}`, 'WebDAV Sync');
                 } else if (report.errors.length > 0 && transferred === 0) {
                     globalThis.toastr?.error(`同步失败：${report.errors[0].message}（${trafficText}）`, 'WebDAV Sync');
@@ -1184,7 +1214,7 @@ export async function mountPanel(initialEnv) {
         const mins = Number(settings.frontendIntervalMinutes || 0);
         if (mins > 0) {
             intervalTimer = setInterval(() => {
-                if (!isRunning) runSync({ pullOnly: false });
+                if (!isRunning) runSync({ automatic: true });
             }, mins * 60 * 1000);
         }
     };
@@ -1208,7 +1238,7 @@ export async function mountPanel(initialEnv) {
     const inputSelectors = [
         '#stws_device_id',
         '#stws_inc_chars', '#stws_inc_chats', '#stws_inc_groups', '#stws_inc_worlds',
-        '#stws_conflict', '#stws_interval_ms', '#stws_safe_delete',
+        '#stws_interval_ms', '#stws_safe_delete',
         '#stws_auto_pull', '#stws_fe_interval',
     ];
     for (const sel of inputSelectors) {

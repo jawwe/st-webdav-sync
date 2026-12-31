@@ -269,7 +269,8 @@ export class StFrontendAdapter {
                         type: ENTITY_TYPES.CHAT,
                         meta,
                         quickSig,
-                        mtime: Date.now(),
+                        msgCount: chatItems ? Number(chatItems) : undefined,
+                        mtime: Date.parse(lastMes) || undefined,
                     });
                 }
             }

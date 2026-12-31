@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WebDavClient } from '../core/webdav.js';
 import { SyncEngine } from '../core/sync-engine.js';
+import { defaultChoice } from '../ui/review.js';
 import {
     ENTITY_TYPES,
     MANIFEST_FILE,
@@ -253,7 +254,13 @@ test('keep-both conflict preserves both versions without data loss', async () =>
     devB.setItem(ENTITY_TYPES.CHAT, meta, chatB);
 
     await engineA.sync();
-    const rB = await engineB.sync();
+    const pending = await engineB.sync();
+    assert.equal(pending.pendingReview, 1);
+    assert.equal(pending.conflictCopies.length, 0);
+    assert.equal(devB.items.size, 1);
+    const preview = await engineB.sync({ dryRun: true });
+    assert.equal(defaultChoice(preview.actions[0]), 'skip');
+    const rB = await engineB.sync({ decisions: [{ ...preview.actions[0], choice: 'both' }] });
 
     assert.equal(rB.conflictCount, 1);
     assert.equal(rB.conflictCopies.length, 1);
@@ -262,8 +269,13 @@ test('keep-both conflict preserves both versions without data loss', async () =>
     assert.ok(conflictKey, 'Expected a conflict copy in Device B');
     assert.equal(devB.items.get(conflictKey)?.content, chatA);
 
-    // Sync Device A so it also receives the preserved conflict copy
-    const rA2 = await engineA.sync();
+    // Old copies must not automatically propagate to a second device.
+    assert.equal((await engineA.sync()).pendingReview, 1);
+    assert.equal(devA.items.has(conflictKey), false);
+    const copy = (await engineA.sync({ dryRun: true })).actions.find(a => a.key === conflictKey);
+    assert.equal(copy.copy, true);
+    assert.equal(defaultChoice(copy), 'skip');
+    const rA2 = await engineA.sync({ decisions: [{ ...copy, choice: 'remote' }] });
     assert.ok(rA2.downloadedCount >= 1);
     assert.ok(devA.items.has(conflictKey), 'Device A should also receive the conflict copy');
 });
@@ -385,13 +397,83 @@ test('character card sync is disabled by default and syncs PNG bytes losslessly 
     devA.setItem(ENTITY_TYPES.CHARACTER, charMeta, /** @type {any} */ (pngA2));
     devB.setItem(ENTITY_TYPES.CHARACTER, charMeta, /** @type {any} */ (pngB));
     await charEngineA.sync();
-    const rConflict = await charEngineB.sync();
+    const preview = await charEngineB.sync({ dryRun: true });
+    const rConflict = await charEngineB.sync({ decisions: [{ ...preview.actions[0], choice: 'both' }] });
     assert.equal(rConflict.conflictCount, 1);
     const conflictCharKey = Array.from(devB.items.keys()).find((k) => k.startsWith('character::') && k.includes('[conflict-'));
     assert.ok(conflictCharKey, 'Expected character conflict copy');
     assert.ok(conflictCharKey.endsWith('.png'), `Expected .png extension preserved, got ${conflictCharKey}`);
     assert.deepEqual(devB.items.get(conflictCharKey)?.content, pngA2);
     assert.deepEqual(devB.items.get(charKey)?.content, pngB);
+});
+
+for (const choice of ['local', 'remote']) {
+    test(`review: keep ${choice} without creating a copy; leave unrelated changes untouched`, async () => {
+        const dav = createMockDavServer();
+        const a = createMockDevice('A');
+        const b = createMockDevice('B');
+        const make = dev => new SyncEngine({ ...dev, webdav: dav.createClient(), options: { deviceId: dev.deviceId } });
+        const first = make(a);
+        const second = make(b);
+        const meta = { characterDir: 'Alice', chatName: 'story' };
+        const remote = serializeJsonl([{ mes: 'first' }, { mes: 'on A' }]);
+        const local = serializeJsonl([{ mes: 'on B' }]);
+        const key = a.setItem(ENTITY_TYPES.CHAT, meta, remote);
+        await first.sync();
+        b.setItem(ENTITY_TYPES.CHAT, meta, local);
+        b.setItem(ENTITY_TYPES.CHAT, { ...meta, chatName: 'unrelated' }, local);
+        dav.resetLog();
+        const preview = await second.sync({ dryRun: true });
+        assert.ok(dav.log.every(entry => entry.method === 'GET'));
+        const row = preview.actions.find(item => item.key === key);
+        assert.equal(row.local.messages, 1);
+        assert.equal(row.remote.messages, 2);
+        assert.equal(row.local.excerpt, undefined);
+        const detail = await second.sync({ dryRun: true, inspect: true, filterKeys: [key] });
+        assert.equal(detail.actions[0].local.excerpt, 'on B');
+        assert.equal(detail.actions[0].remote.excerpt, 'on A');
+        const done = await second.sync({ decisions: [{ ...row, choice }] });
+        assert.deepEqual(done.errors, []);
+        assert.equal(done.conflictCopies.length, 0);
+        assert.equal(b.items.size, 2);
+        assert.equal((await second.sync({ dryRun: true })).actions.length, 1);
+        await first.sync();
+        assert.equal(a.items.size, 1);
+        for (const dev of [a, b]) assert.equal(dev.items.get(key).content, choice === 'local' ? local : remote);
+    });
+}
+
+test('review rejects stale choices before applying other selections and releases the lock', async () => {
+    const dav = createMockDavServer();
+    const dev = createMockDevice('A');
+    const engine = new SyncEngine({ ...dev, webdav: dav.createClient() });
+    for (const chatId of ['1', '2']) dev.setItem(ENTITY_TYPES.GROUP_CHAT, { chatId }, '{"mes":"start"}');
+    const { actions } = await engine.sync({ dryRun: true });
+    dev.setItem(ENTITY_TYPES.GROUP_CHAT, { chatId: '2' }, '{"mes":"later"}');
+    await assert.rejects(engine.sync({ decisions: actions.map(item => ({ ...item, choice: 'local' })) }), /重新比对/);
+    assert.equal(dav.files.size, 0);
+    assert.equal((await engine.sync({ decisions: [] })).uploadedCount, 0);
+});
+
+test('review never overwrites a newer remote chat that arrived during selection', async () => {
+    const dav = createMockDavServer();
+    const a = createMockDevice('A');
+    const b = createMockDevice('B');
+    const first = new SyncEngine({ ...a, webdav: dav.createClient() });
+    const second = new SyncEngine({ ...b, webdav: dav.createClient() });
+    const meta = { characterDir: 'Alice', chatName: 'one' };
+    a.setItem(ENTITY_TYPES.CHAT, meta, '{"mes":"A"}');
+    await first.sync();
+    const key = b.setItem(ENTITY_TYPES.CHAT, meta, '{"mes":"B"}');
+    const { actions } = await second.sync({ dryRun: true });
+    a.setItem(ENTITY_TYPES.CHAT, meta, '{"mes":"A2"}');
+    await first.sync();
+    dav.resetLog();
+    await assert.rejects(second.sync({ decisions: [{ ...actions[0], choice: 'local' }] }), /重新比对/);
+    assert.equal(dav.log.some(entry => entry.method === 'PUT' && entry.path !== '.sync.lock'), false);
+    assert.equal(b.items.get(key).content, '{"mes":"B"}');
+    const updated = await second.sync({ dryRun: true, inspect: true, filterKeys: [key] });
+    assert.equal(updated.actions[0].remote.excerpt, 'A2');
 });
 
 test('emits single planned event with total count and tracks HTTP traffic across devices', async () => {

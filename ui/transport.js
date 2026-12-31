@@ -19,12 +19,15 @@ export async function postBackend(route, body) {
     return data;
 }
 
-export async function syncBackend(serverPlugin, settings, { dryRun, filterKeys, pullOnly }) {
+export async function syncBackend(serverPlugin, settings, { dryRun, filterKeys, pullOnly, decisions, inspect }) {
     // Older servers ignore filterKeys, pullOnly and per-request settings.
     if (!serverPlugin.info?.scopedSync) {
         throw new Error('请重新运行安装脚本更新后端插件至 0.3.0 或更高版本，重启酒馆后再同步。');
     }
-    const data = await postBackend('sync', { settings, dryRun, filterKeys, pullOnly });
+    if (!serverPlugin.info?.reviewSync) {
+        throw new Error('后端不支持差异确认，请更新后端至 0.5.0 或更高版本并重启酒馆。');
+    }
+    const data = await postBackend('sync', { settings, dryRun, filterKeys, pullOnly, decisions, inspect });
     if (!data.ok || !data.report) throw new Error(data.error || '后端未返回同步结果');
     return data.report;
 }

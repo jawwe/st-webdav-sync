@@ -3,7 +3,7 @@
  * - Zero-PROPFIND single-manifest design
  * - Fast-path incremental hashing via quickSig
  * - Checkpointed resume on Jianguoyun 503 rate limits
- * - Keep-both conflict resolution (never silently loses messages)
+ * - Explicit per-item conflict decisions with stale-plan checks
  * - Safe delete protection
  * - Missing character card detection
  * - Soft lock to prevent concurrent manifest corruption
@@ -90,6 +90,87 @@ function safeLabel(obj) {
     return JSON.stringify(obj);
 }
 
+function countActions(actions) {
+    const counts = {
+        push: 0,
+        pull: 0,
+        conflict: 0,
+        deleteRemote: 0,
+        deleteLocal: 0,
+        missingCharacter: 0,
+        noop: 0,
+    };
+    for (const a of actions) {
+        if (a.action === 'push') counts.push++;
+        else if (a.action === 'pull') counts.pull++;
+        else if (a.action === 'conflict') counts.conflict++;
+        else if (a.action === 'delete-remote') counts.deleteRemote++;
+        else if (a.action === 'delete-local') counts.deleteLocal++;
+        else if (a.action === 'missing-character') counts.missingCharacter++;
+        else counts.noop++;
+    }
+    return counts;
+}
+
+function isCopy(item) {
+    return /\[conflict-\d{8}-\d{6}\](?:\.png)?$/i.test(safeLabel(item.meta));
+}
+
+function describeChange(item, safeDelete) {
+    const { key, type, action, localItem, remoteEntry, localHash, localContent } = item;
+    const chat = type === ENTITY_TYPES.CHAT || type === ENTITY_TYPES.GROUP_CHAT;
+    const remoteHash = remoteEntry && !remoteEntry.deleted ? remoteEntry.sha256 : null;
+    const choices = [];
+    if (action !== 'missing-character') {
+        if (localHash) choices.push('local');
+        if (remoteHash) choices.push('remote');
+        if (localHash && remoteHash) choices.push('both');
+        if (!safeDelete && action.startsWith('delete-')) choices.push('delete');
+    }
+    return {
+        key, type, action, label: safeLabel(item.meta), localHash, remoteHash, choices,
+        copy: isCopy(item),
+        local: localItem ? {
+            mtime: localItem.mtime,
+            size: localContent === null ? localItem.size : toUint8Array(localContent).byteLength,
+            messages: chat ? (typeof localContent === 'string' ? countJsonlMessages(localContent)
+                : item.baseRecord?.msgCount ?? localItem.msgCount) : undefined,
+        } : null,
+        remote: remoteHash ? {
+            mtime: remoteEntry.mtime, device: remoteEntry.updatedBy, size: remoteEntry.rawSize,
+            messages: chat ? remoteEntry.msgCount : undefined,
+        } : null,
+    };
+}
+
+function lastMessage(content) {
+    if (!content) return '';
+    for (const line of content.trim().split(/\r?\n/).reverse()) {
+        try {
+            const row = JSON.parse(line);
+            if (typeof row.mes === 'string' && row.mes.trim()) return row.mes.trim().slice(-240);
+        } catch { /* Ignore non-message rows. */ }
+    }
+    return '';
+}
+
+// A reviewed plan is an allowlist. Validate every choice before writing any item.
+function reviewedQueue(actions, decisions, safeDelete) {
+    const byKey = new Map(actions.map(item => [item.key, item]));
+    return decisions.map(decision => {
+        const item = byKey.get(decision.key);
+        if (!item || item.action === 'noop') throw new Error('差异清单已变化，请重新比对。');
+        byKey.delete(item.key);
+        const change = describeChange(item, safeDelete);
+        if (change.localHash !== decision.localHash || change.remoteHash !== decision.remoteHash
+            || change.action !== decision.action || !change.choices.includes(decision.choice)) {
+            throw new Error(`记录已变化或选择无效，请重新比对：${change.label}`);
+        }
+        const action = { local: 'push', remote: 'pull', both: 'conflict', delete: item.action }[decision.choice];
+        return { ...item, action };
+    });
+}
+
 /**
  * Clone metadata with a new conflict copy name.
  * @param {import('./protocol.js').EntityType} type
@@ -144,7 +225,6 @@ export class SyncEngine {
      *     includeChats?: boolean,
      *     includeGroups?: boolean,
      *     includeWorlds?: boolean,
-     *     conflictStrategy?: 'keep-both' | 'prefer-remote' | 'prefer-local',
      *     safeDelete?: boolean,
      *     checkpointEvery?: number,
      *     lockTtlMs?: number,
@@ -163,7 +243,6 @@ export class SyncEngine {
             includeChats: options.includeChats ?? true,
             includeGroups: options.includeGroups ?? true,
             includeWorlds: options.includeWorlds ?? true,
-            conflictStrategy: options.conflictStrategy || 'keep-both',
             safeDelete: options.safeDelete ?? true,
             checkpointEvery: Math.max(1, Number(options.checkpointEvery ?? 20)),
             lockTtlMs: Math.max(30_000, Number(options.lockTtlMs ?? 10 * 60 * 1000)),
@@ -392,7 +471,7 @@ export class SyncEngine {
                 }
             } else if (localHash && remoteHash && localHash !== remoteHash) {
                 if (!baseHash) {
-                    // Both sides have distinct files with no prior sync baseline -> keep both safely!
+                    // No common baseline: wait for a user decision.
                     action = 'conflict';
                 } else if (localHash === baseHash) {
                     action = 'pull';
@@ -416,36 +495,17 @@ export class SyncEngine {
             });
         }
 
-        const counts = {
-            push: 0,
-            pull: 0,
-            conflict: 0,
-            deleteRemote: 0,
-            deleteLocal: 0,
-            missingCharacter: 0,
-            noop: 0,
-        };
-        for (const a of actions) {
-            if (a.action === 'push') counts.push++;
-            else if (a.action === 'pull') counts.pull++;
-            else if (a.action === 'conflict') counts.conflict++;
-            else if (a.action === 'delete-remote') counts.deleteRemote++;
-            else if (a.action === 'delete-local') counts.deleteLocal++;
-            else if (a.action === 'missing-character') counts.missingCharacter++;
-            else counts.noop++;
-        }
-
         return {
             manifest,
             actions,
             missingCharacters: Array.from(missingCharacters).sort(),
-            counts,
+            counts: countActions(actions),
         };
     }
 
     /**
      * Execute full or incremental sync (or dry-run preview).
-     * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: Set<string> | string[] | null, pullOnly?: boolean }} [opts]
+     * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: Set<string> | string[] | null, pullOnly?: boolean, decisions?: any[], inspect?: boolean }} [opts]
      */
     async sync(opts = {}) {
         const dryRun = Boolean(opts.dryRun);
@@ -460,6 +520,25 @@ export class SyncEngine {
 
         if (dryRun) {
             const plan = await this.buildPlan({ filterKeys: opts.filterKeys });
+            const changes = plan.actions.filter(a => a.action !== 'noop');
+            const actions = changes.map(item => describeChange(item, this.options.safeDelete));
+            // Read message text only on explicit request, never in the normal list or sync log.
+            if (opts.inspect && changes.length === 1 && [ENTITY_TYPES.CHAT, ENTITY_TYPES.GROUP_CHAT].includes(changes[0].type)) {
+                const item = changes[0];
+                const row = actions[0];
+                if (row.local) {
+                    const text = item.localContent ?? await this.localAdapter.readItem(item.localItem);
+                    if (await sha256Hex(text) !== row.localHash) throw new Error('本地聊天已变化，请重新比对。');
+                    row.local.excerpt = lastMessage(text);
+                }
+                if (row.remote) {
+                    const bytes = await this.webdav.getBytes(item.remoteEntry.blobPath);
+                    if (!bytes) throw new Error('远端聊天不存在，请重新比对。');
+                    const text = await gunzipText(bytes);
+                    if (await sha256Hex(text) !== row.remoteHash) throw new Error('远端聊天已变化，请重新比对。');
+                    row.remote.excerpt = lastMessage(text);
+                }
+            }
             return {
                 dryRun: true,
                 partial: false,
@@ -494,16 +573,18 @@ export class SyncEngine {
                 remoteDeletedSkipped: [],
                 remainingCount: 0,
                 errors: [],
-                actions: plan.actions
-                    .filter((a) => a.action !== 'noop')
-                    .map((a) => ({ action: a.action, key: a.key, type: a.type, label: safeLabel(a.meta) })),
+                actions,
             };
         }
 
+        if (opts.decisions !== undefined && (!Array.isArray(opts.decisions) || pullOnly)) {
+            throw new Error('无效的差异清单。');
+        }
         await this._acquireLock(Boolean(opts.forceUnlock));
 
         const report = {
             dryRun: false,
+            pendingReview: 0,
             partial: false,
             rateLimited: false,
             startedAt,
@@ -540,6 +621,7 @@ export class SyncEngine {
         try {
             const plan = await this.buildPlan({ filterKeys: opts.filterKeys });
             const { manifest } = plan;
+            const selected = opts.decisions && reviewedQueue(plan.actions, opts.decisions, this.options.safeDelete);
             report.counts = plan.counts;
             report.missingCharacters = plan.missingCharacters;
             report.remoteTraffic = /** @type {any} */ (manifest).traffic || null;
@@ -566,9 +648,13 @@ export class SyncEngine {
                 }
             }
 
-            const workQueue = plan.actions.filter((a) => {
+            const workQueue = selected ?? plan.actions.filter((a) => {
                 if (a.action === 'noop' || a.action === 'missing-character') return false;
-                if (pullOnly && (a.action === 'push' || a.action === 'delete-remote' || a.action === 'conflict')) return false;
+                if (a.action === 'conflict' || isCopy(a)) {
+                    report.pendingReview++;
+                    return false;
+                }
+                if (pullOnly && (a.action === 'push' || a.action === 'delete-remote')) return false;
                 return true;
             });
 
@@ -588,7 +674,7 @@ export class SyncEngine {
                 phase: 'planned',
                 current: 0,
                 total: workQueue.length,
-                counts: plan.counts,
+                counts: countActions(workQueue),
                 message: workQueue.length > 0 ? `预计同步 ${workQueue.length} 个文件` : '已是最新，无需同步',
             });
 
@@ -705,12 +791,17 @@ export class SyncEngine {
                         const content = item.localContent !== null
                             ? item.localContent
                             : await this.localAdapter.readItem(/** @type {LocalItemDescriptor} */ (item.localItem));
-                        const hashHex = item.localHash || await sha256Hex(content);
+                        const hashHex = item.localContent === null ? await sha256Hex(content) : item.localHash;
+                        if (hashHex !== item.localHash) throw new Error('本地内容已变化，请重新比对。');
                         await pushLocalContent(item, content, hashHex);
                         opsSinceCheckpoint++;
                     } else if (item.action === 'pull') {
                         const remoteEntry = /** @type {import('./protocol.js').ManifestEntry} */ (item.remoteEntry);
                         const content = await downloadRemoteContent(remoteEntry);
+                        if (await sha256Hex(content) !== remoteEntry.sha256) throw new Error('远端文件与清单不一致，已停止覆盖。');
+                        if (item.localItem && await sha256Hex(await this.localAdapter.readItem(item.localItem)) !== item.localHash) {
+                            throw new Error('本地内容已变化，已停止覆盖，请重新比对。');
+                        }
                         const written = await this.localAdapter.writeItem({
                             key: item.key,
                             type: item.type,
@@ -734,44 +825,19 @@ export class SyncEngine {
                         const localContent = item.localContent !== null
                             ? item.localContent
                             : await this.localAdapter.readItem(/** @type {LocalItemDescriptor} */ (item.localItem));
-                        const localHash = item.localHash || await sha256Hex(localContent);
+                        const localHash = item.localContent === null ? await sha256Hex(localContent) : item.localHash;
+                        if (localHash !== item.localHash) throw new Error('本地内容已变化，请重新比对。');
 
                         if (item.remoteEntry && !item.remoteEntry.deleted) {
                             const remoteContent = await downloadRemoteContent(item.remoteEntry);
                             const remoteHash = await sha256Hex(remoteContent);
+                            if (remoteHash !== item.remoteEntry.sha256) throw new Error('远端文件与清单不一致，请重新比对。');
                             const conflictMeta = buildConflictMeta(item.type, item.meta);
                             const conflictKey = makeLogicalKey(item.type, conflictMeta);
 
-                            if (this.options.conflictStrategy === 'prefer-remote') {
-                                // Backup local as conflict copy, overwrite canonical with remote.
-                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, localContent);
-                                const written = await this.localAdapter.writeItem({ key: item.key, type: item.type, meta: item.remoteEntry.meta }, remoteContent);
-                                report.updatedLocalKeys.push(item.key);
-                                report.conflictCopies.push({ original: label, copy: safeLabel(conflictMeta) });
-                                await pushLocalContent(item, localContent, localHash, conflictMeta);
-                                pendingBaselines[item.key] = {
-                                    key: item.key,
-                                    type: item.type,
-                                    baseHash: item.remoteEntry.sha256,
-                                    localHash: item.remoteEntry.sha256,
-                                    quickSig: written?.quickSig || '',
-                                    blobPath: item.remoteEntry.blobPath,
-                                    mtime: written?.mtime || Date.now(),
-                                    msgCount: item.remoteEntry.msgCount || 0,
-                                    lastSyncAt: new Date().toISOString(),
-                                };
-                            } else {
-                                // 'keep-both' (default) or 'prefer-local':
-                                // Save remote version as a conflict copy locally (and sync it up on keep-both) so nothing is lost.
-                                await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, remoteContent);
-                                report.conflictCopies.push({ original: label, copy: safeLabel(conflictMeta) });
-                                await pushLocalContent(item, localContent, localHash);
-                                if (this.options.conflictStrategy === 'keep-both') {
-                                    await pushLocalContent(item, remoteContent, remoteHash, conflictMeta);
-                                }
-                            }
-                        } else {
-                            // Remote was deleted while local was edited: keep local version & revive it!
+                            await this.localAdapter.writeItem({ key: conflictKey, type: item.type, meta: conflictMeta }, remoteContent);
+                            report.conflictCopies.push({ original: label, copy: safeLabel(conflictMeta) });
+                            await pushLocalContent(item, remoteContent, remoteHash, conflictMeta);
                             await pushLocalContent(item, localContent, localHash);
                         }
                         opsSinceCheckpoint++;
@@ -861,7 +927,7 @@ export class SyncEngine {
             if (typeof this.stateStore.appendLog === 'function') {
                 await this.stateStore.appendLog({
                     ...report,
-                    summary: `↑${report.uploadedCount} ↓${report.downloadedCount} 冲突${report.conflictCount} 错${report.errors.length}`,
+                    summary: `↑${report.uploadedCount} ↓${report.downloadedCount} 冲突${report.conflictCount} 错${report.errors.length} 待确认${report.pendingReview}`,
                 }).catch(() => {});
             }
         }

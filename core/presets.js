@@ -3,7 +3,7 @@
  * legacy baseUrl migration, and version comparison utilities.
  */
 
-export const EXTENSION_VERSION = '0.4.0';
+export const EXTENSION_VERSION = '0.5.0';
 export const REPO_URL = 'https://github.com/jawwe/st-webdav-sync';
 export const REMOTE_MANIFEST_URL = 'https://raw.githubusercontent.com/jawwe/st-webdav-sync/main/manifest.json';
 

@@ -350,3 +350,45 @@
     font-size: 11px;
     line-height: 1.5;
 }
+
+dialog.stws-review {
+    width: min(740px, 96vw);
+    max-width: 96vw;
+    max-height: 92vh;
+    max-height: 92dvh;
+    border: 1px solid #8886;
+    border-radius: 14px;
+    padding: 0;
+    margin: auto;
+    background: #171b22;
+    color: #f2f3f5;
+    font-size: 14px;
+    text-align: left;
+    line-height: 1.5;
+}
+.stws-review[open] { display: flex; flex-direction: column; }
+.stws-review::backdrop { background: #07090eb8; }
+.stws-review header, .stws-review footer { padding: 12px 16px; }
+.stws-review strong { font-size: 18px; }
+.stws-review p { margin: 4px 0 10px; }
+.stws-review section { overflow-y: auto; overscroll-behavior: contain; padding: 0 12px; }
+.stws-review article { background: #ffffff0c; border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.stws-review article > div:not(.stws-review-bar) { font-size: 13px; color: #c5cedc; }
+.stws-review-bar, .stws-review footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.stws-review-bar b, .stws-review [data-count] { flex: 1 1 160px; min-width: 0; }
+.stws-review .menu_button, .stws-review select.text_pole { margin: 0; width: auto; white-space: nowrap; }
+.stws-review .text_pole, .stws-review .menu_button { color: #eee; background-color: #333943; }
+.stws-review .menu_button:disabled { opacity: .45; cursor: default; }
+.stws-review [data-apply] { background: #21645b; }
+.stws-review input[type="search"] { flex: 1 1 180px; margin: 0; }
+.stws-review article select { flex: 1 1 120px; }
+.stws-review article > div:nth-child(4) { margin-top: 8px; }
+.stws-review-detail { white-space: pre-wrap; }
+.stws-review [data-count] { font-size: 12px; }
+@media (max-width: 540px) {
+    .stws-review header, .stws-review footer { padding: 9px; }
+    .stws-review header p { font-size: 12px; }
+    .stws-review .menu_button { min-height: 32px; }
+    .stws-review footer { justify-content: space-between; }
+    .stws-review [data-count] { flex-basis: 100%; order: -1; }
+}

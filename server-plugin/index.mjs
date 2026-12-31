@@ -35,7 +35,6 @@ const DEFAULT_CONFIG = {
     includeChats: true,
     includeGroups: true,
     includeWorlds: true,
-    conflictStrategy: 'keep-both',
     safeDelete: true,
     minIntervalMs: 260,
     scheduleEnabled: false,
@@ -87,7 +86,6 @@ function mergeConfig(body) {
         includeChats: body.includeChats ?? config.includeChats,
         includeGroups: body.includeGroups ?? config.includeGroups,
         includeWorlds: body.includeWorlds ?? config.includeWorlds,
-        conflictStrategy: body.conflictStrategy || config.conflictStrategy,
         safeDelete: body.safeDelete ?? config.safeDelete,
         minIntervalMs: body.minIntervalMs !== undefined ? Math.max(0, Number(body.minIntervalMs)) : config.minIntervalMs,
         scheduleEnabled: body.scheduleEnabled ?? config.scheduleEnabled,
@@ -127,7 +125,7 @@ function createWebDav(overrides = {}) {
 
 /**
  * Execute a server-side sync run with concurrency guard.
- * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, userDataDir?: string }} [opts]
+ * @param {{ dryRun?: boolean, forceUnlock?: boolean, filterKeys?: string[], pullOnly?: boolean, decisions?: any[], inspect?: boolean, userDataDir?: string }} [opts]
  */
 async function runSync(opts = {}, active = config) {
     if (running) {
@@ -153,7 +151,6 @@ async function runSync(opts = {}, active = config) {
                 includeChats: Boolean(active.includeChats),
                 includeGroups: Boolean(active.includeGroups),
                 includeWorlds: Boolean(active.includeWorlds),
-                conflictStrategy: /** @type {any} */ (active.conflictStrategy || 'keep-both'),
                 safeDelete: Boolean(active.safeDelete),
                 trafficState: storedTraffic,
             },
@@ -164,6 +161,8 @@ async function runSync(opts = {}, active = config) {
             forceUnlock: Boolean(opts.forceUnlock),
             filterKeys: opts.filterKeys,
             pullOnly: Boolean(opts.pullOnly),
+            decisions: opts.decisions,
+            inspect: Boolean(opts.inspect),
         });
 
         let latestTraffic = null;
@@ -210,6 +209,7 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
             ok: true,
             id: info.id,
             scopedSync: true,
+            reviewSync: true,
             updateStatus,
             version: EXTENSION_VERSION,
             platform: process.platform,
@@ -275,6 +275,8 @@ export async function init(router, { dataDir = __dirname, updateStatus = 'manual
                 userDataDir,
                 filterKeys: body.filterKeys,
                 pullOnly: Boolean(body.pullOnly),
+                decisions: body.decisions,
+                inspect: Boolean(body.inspect),
             }, mergeConfig(body.settings || {}));
             res.json({ ok: true, report });
         } catch (err) {

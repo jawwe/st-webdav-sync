@@ -19,6 +19,7 @@ test('automatic transport prefers the backend and leaves explicit choices intact
         assert.equal(resolveTransport(mode, { available: true }), mode);
     }
     await assert.rejects(syncBackend({ info: {} }, {}, { pullOnly: true }), /更新后端/);
+    await assert.rejects(syncBackend({ info: { scopedSync: true } }, {}, { decisions: [] }), /差异确认/);
 });
 
 async function installPlugin(t) {
@@ -112,7 +113,9 @@ test('panel requests reach the installed backend and preserve scope and saved se
     const startup = await syncBackend(server, settings, { pullOnly: true });
     assert.equal(startup.uploadedCount, 0);
     const key = makeLogicalKey(ENTITY_TYPES.CHAT, { characterDir: 'Alice', chatName: 'first' });
-    const current = await syncBackend(server, settings, { filterKeys: [key] });
+    const detail = await syncBackend(server, settings, { dryRun: true, inspect: true, filterKeys: [key] });
+    assert.equal(detail.actions[0].local.excerpt, 'hi');
+    const current = await syncBackend(server, settings, { decisions: [{ ...detail.actions[0], choice: 'local' }] });
     assert.equal(current.uploadedCount, 1);
     const remaining = await syncBackend(server, settings, {});
     assert.equal(remaining.uploadedCount, 1);
