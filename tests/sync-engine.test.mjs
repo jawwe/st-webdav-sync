@@ -778,3 +778,241 @@ test('emits single planned event with total count and tracks HTTP traffic across
     assert.ok(rB.traffic);
     assert.ok(rB.traffic.downloadedBytes >= rB.trafficDownloadedBytes);
 });
+
+test('cleanup keeps same-name local revision intact if cloud manifest commit fails', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local-only continuation']);
+    const before = b.items.get(key).content;
+    const cloudBefore = new Map(dav.files);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    const plan = keepVersion(group, group.versions.find(v => v.remote && !v.local));
+    dav.resetLog();
+    dav.setFailPutAfter(0);
+    await assert.rejects(b.engine.cleanupChats(plan), /未改动本地聊天/);
+    assert.deepEqual(dav.files, cloudBefore);
+    assert.equal(dav.files.has('.sync.lock'), false);
+    assert.equal(dav.log.filter(r => r.method === 'DELETE' && r.path !== '.sync.lock').length, 0);
+    assert.equal(b.items.get(key).content, before);
+    assert.equal(b.items.size, 1);
+    dav.setFailPutAfter(Infinity);
+    const result = await b.engine.cleanupChats(plan);
+    assert.deepEqual(result.errors, []);
+    assert.equal(b.items.get(key).content, a.items.get(key).content);
+    assert.equal(b.items.size, 1, 'successful cleanup removes the temporary recovery copy');
+    assert.equal((await b.engine.sync({ dryRun: true })).actions.length, 0);
+});
+
+test('cleanup refuses same-name local revision changed since preview', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local-only continuation']);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    const plan = keepVersion(group, group.versions.find(v => v.remote && !v.local));
+    b.add('story', ['hello', 'go', 'local-only continuation', 'new local turn']);
+    const before = b.items.get(key).content;
+    await assert.rejects(b.engine.cleanupChats(plan), /重新扫描/);
+    assert.equal(b.items.get(key).content, before);
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup never touches local chats when manifest readback fails after a successful PUT', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    const retired = a.add('early', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local turn']);
+    b.add('early', ['hello', 'go']);
+    const before = new Map(b.items);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    const plan = keepVersion(group, group.versions.find(v => v.key === key && v.remote && !v.local));
+    const originalGet = b.engine.webdav.getBytes.bind(b.engine.webdav);
+    const originalPut = b.engine.webdav.putBytes.bind(b.engine.webdav);
+    let committed = false;
+    b.engine.webdav.putBytes = async (path, bytes) => {
+        await originalPut(path, bytes);
+        if (path === MANIFEST_FILE) committed = true;
+    };
+    b.engine.webdav.getBytes = async path => {
+        if (path === MANIFEST_FILE && committed) throw new Error('lost manifest readback');
+        return originalGet(path);
+    };
+    dav.resetLog();
+    await assert.rejects(b.engine.cleanupChats(plan), /提交状态未确认/);
+    assert.equal(committed, true);
+    assert.deepEqual(b.items, before);
+    assert.ok(b.items.has(retired));
+    assert.ok(dav.log.every(r => r.method !== 'DELETE' || r.path === '.sync.lock'));
+    assert.equal(dav.files.has('.sync.lock'), false);
+    b.engine.webdav.getBytes = originalGet;
+    const review = await b.engine.sync({ dryRun: true });
+    assert.equal(review.actions.find(v => v.key === key)?.action, 'conflict');
+});
+
+test('cleanup rechecks local changes made during manifest commit, including a new same-name chat', async () => {
+    for (const preexisting of [true, false]) {
+        const dav = createMockDavServer();
+        const a = cleanupDevice(dav, 'A');
+        const b = cleanupDevice(dav, 'B');
+        const key = a.add('story', ['hello', 'go']);
+        await a.engine.sync();
+        b.add('earlier', ['hello', 'go']);
+        if (preexisting) b.add('story', ['hello', 'go', 'old local']);
+        const { groups: [group] } = await b.engine.cleanupChats();
+        const plan = keepVersion(group, group.versions.find(v => v.key === key && v.remote && !v.local));
+        let edited;
+        const put = b.engine.webdav.putBytes.bind(b.engine.webdav);
+        b.engine.webdav.putBytes = async (path, bytes) => {
+            await put(path, bytes);
+            if (path === MANIFEST_FILE) {
+                b.add('story', ['hello', 'go', 'new local edit']);
+                edited = b.items.get(key).content;
+            }
+        };
+        dav.resetLog();
+        await assert.rejects(b.engine.cleanupChats(plan), /本地清理中止/);
+        assert.equal(b.items.get(key).content, edited);
+        assert.equal(b.items.size, 2);
+        assert.ok(dav.log.every(r => r.method !== 'DELETE' || r.path === '.sync.lock'));
+        assert.equal(dav.files.has('.sync.lock'), false);
+    }
+});
+
+test('cleanup retains a verified recovery chat if local overwrite saved but its response failed', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    a.add('early', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local-only continuation']);
+    const before = b.items.get(key).content;
+    const { groups: [group] } = await b.engine.cleanupChats();
+    const plan = keepVersion(group, group.versions.find(v => v.key === key && v.remote && !v.local));
+    const write = b.localAdapter.writeItem.bind(b.localAdapter);
+    b.localAdapter.writeItem = async (entry, content) => {
+        const result = await write(entry, content);
+        if (entry.key === key) throw new Error('lost local save response');
+        return result;
+    };
+    dav.resetLog();
+    await assert.rejects(b.engine.cleanupChats(plan), /请检查本地恢复副本.*cleanup-recovery-/);
+    assert.equal(b.items.get(key).content, a.items.get(key).content);
+    const backups = [...b.items.values()].filter(v => v.meta.chatName.startsWith('cleanup-recovery-'));
+    assert.equal(backups.length, 1);
+    assert.equal(backups[0].content, before);
+    assert.equal([...dav.files.keys()].filter(k => k.startsWith('blobs/')).length, 2);
+    assert.ok(dav.log.every(r => r.method !== 'DELETE' || r.path === '.sync.lock'));
+    assert.equal(dav.files.has('.sync.lock'), false);
+    // The recovery chat is an ordinary local chat, independently discoverable after restart.
+    const reopened = new SyncEngine({ ...b, webdav: dav.createClient(), options: { deviceId: 'B' } });
+    assert.ok((await reopened.cleanupChats()).groups.some(g => g.versions.some(v => v.name === backups[0].meta.chatName)));
+});
+
+test('cleanup aborts without overwriting if writing its recovery copy fails', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local-only continuation']);
+    const before = b.items.get(key).content;
+    const { groups: [group] } = await b.engine.cleanupChats();
+    b.localAdapter.writeItem = async () => { throw new Error('disk full'); };
+    await assert.rejects(b.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.remote && !v.local))), /待核验/);
+    assert.equal(b.items.get(key).content, before);
+    assert.equal(b.items.size, 1);
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup keeps all recovery copies and retired blobs when a later group fails', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    for (const name of ['one', 'two']) {
+        a.add(name, ['hello', name]);
+        a.add(name + ' earlier', ['hello', name]);
+        b.add(name, ['hello', name, 'local ' + name]);
+    }
+    await a.engine.sync();
+    const before = [...b.items.values()].map(v => v.content).sort();
+    const { groups } = await b.engine.cleanupChats();
+    assert.equal(groups.length, 2);
+    const plan = groups.flatMap(group => keepVersion(group, group.versions.find(v => v.remote && !v.name.endsWith(' earlier'))));
+    const failKey = plan[1].keepKey;
+    const write = b.localAdapter.writeItem.bind(b.localAdapter);
+    b.localAdapter.writeItem = async (entry, content) => {
+        if (entry.key === failKey) throw new Error('local write failed');
+        return write(entry, content);
+    };
+    dav.resetLog();
+    await assert.rejects(b.engine.cleanupChats(plan), /恢复副本/);
+    const backups = [...b.items.values()].filter(v => v.meta.chatName.startsWith('cleanup-recovery-'));
+    assert.deepEqual(backups.map(v => v.content).sort(), before);
+    assert.equal([...dav.files.keys()].filter(k => k.startsWith('blobs/')).length, 4);
+    assert.ok(dav.log.every(r => r.method !== 'DELETE' || r.path === '.sync.lock'));
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup protects a local edit during recovery copy creation', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local turn']);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    const write = b.localAdapter.writeItem.bind(b.localAdapter);
+    let edited;
+    b.localAdapter.writeItem = async (entry, content) => {
+        const result = await write(entry, content);
+        if (entry.meta.chatName.startsWith('cleanup-recovery-')) {
+            b.add('story', ['hello', 'go', 'local turn', 'new edit']);
+            edited = b.items.get(key).content;
+        }
+        return result;
+    };
+    await assert.rejects(b.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.remote && !v.local))),
+        /本地聊天已变化/);
+    assert.equal(b.items.get(key).content, edited);
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup leaves a recovery copy if baseline persistence fails after replacement', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local continuation']);
+    const before = b.items.get(key).content;
+    const { groups: [group] } = await b.engine.cleanupChats();
+    b.stateStore.setMany = async () => { throw new Error('state save failed'); };
+    await assert.rejects(b.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.remote && !v.local))), /恢复副本/);
+    assert.ok([...b.items.values()].some(v => v.meta.chatName.startsWith('cleanup-recovery-') && v.content === before));
+    assert.equal(dav.files.has('.sync.lock'), false);
+});
+
+test('cleanup reports a log-save failure without reporting a completed replacement as uncommitted', async () => {
+    const dav = createMockDavServer();
+    const a = cleanupDevice(dav, 'A');
+    const b = cleanupDevice(dav, 'B');
+    const key = a.add('story', ['hello', 'go']);
+    await a.engine.sync();
+    b.add('story', ['hello', 'go', 'local continuation']);
+    const { groups: [group] } = await b.engine.cleanupChats();
+    b.stateStore.appendLog = async () => { throw new Error('log storage failed'); };
+    const report = await b.engine.cleanupChats(keepVersion(group, group.versions.find(v => v.remote && !v.local)));
+    assert.match(report.errors[0].message, /清理记录保存失败/);
+    assert.equal(b.items.get(key).content, a.items.get(key).content);
+    assert.equal(b.items.size, 1);
+    assert.equal(dav.files.has('.sync.lock'), false);
+});

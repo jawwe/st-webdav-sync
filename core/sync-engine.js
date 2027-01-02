@@ -418,10 +418,38 @@ export class SyncEngine {
         return text;
     }
 
-    async _duplicateGroups(manifest, keys) {
-        const items = await this.localAdapter.listItems({
+    async _listCleanupChats() {
+        return this.localAdapter.listItems({
             includeCharacters: false, includeChats: true, includeGroups: false, includeWorlds: false, strict: true, simple: true,
         });
+    }
+
+    async _verifyCleanupLocal(item, hash, text) {
+        const saved = await this.localAdapter.readItem(item);
+        const localHash = await sha256Hex(saved);
+        if (localHash !== hash && serializeJsonl(parseJsonl(saved)) !== serializeJsonl(parseJsonl(text))) {
+            throw new Error('保留项写入校验失败，已停止清理。');
+        }
+        return localHash;
+    }
+
+    async _assertCleanupTarget(keep, oldLocal) {
+        const expected = keep.local ? keep : oldLocal;
+        if (expected) {
+            if (await sha256Hex(await this.localAdapter.readItem(expected.local)) !== expected.hash) {
+                throw new Error('本地聊天已变化，请重新扫描。');
+            }
+        } else {
+            // A formerly cloud-only keeper may have acquired a new local version.
+            const folded = keep.key.normalize().toLowerCase();
+            if ((await this._listCleanupChats()).some(item => item.key.normalize().toLowerCase() === folded)) {
+                throw new Error('本地已有同名聊天，请重新扫描。');
+            }
+        }
+    }
+
+    async _duplicateGroups(manifest, keys) {
+        const items = await this._listCleanupChats();
         const byCharacter = new Map();
         const add = (key, entry, side) => {
             if (entry.type !== ENTITY_TYPES.CHAT || (keys && !keys.has(key))) return;
@@ -518,7 +546,9 @@ export class SyncEngine {
             const updatedLocalKeys = [];
             const baselines = {};
             const type = ENTITY_TYPES.CHAT;
-            // Publish verified keepers first. Old blobs remain readable until the new manifest commits.
+            const pendingKeepers = [];
+            // Stage remote keepers and the manifest without changing any local chat.
+            // Old blobs remain readable until the new manifest commits.
             for (const { group, keep } of plans) {
                 const { key, meta, text, hash } = keep;
                 const other = group.filter(v => v !== keep);
@@ -534,22 +564,9 @@ export class SyncEngine {
                         updatedAt: now, updatedBy: device, deleted: false };
                     await this._readCleanupBlob(entry);
                 }
-                let local = keep.local;
-                if (!local) {
-                    if (oldLocal && await sha256Hex(await this.localAdapter.readItem(oldLocal.local)) !== oldLocal.hash) {
-                        throw new Error('本地聊天已变化，请重新扫描。');
-                    }
-                    local = await this.localAdapter.writeItem({ key, type, meta }, text);
-                    updatedLocalKeys.push(key);
-                }
-                const saved = await this.localAdapter.readItem(local || { key, type, meta });
-                const localHash = await sha256Hex(saved);
-                if (localHash !== hash && serializeJsonl(parseJsonl(saved)) !== serializeJsonl(parseJsonl(text))) {
-                    throw new Error('保留项写入校验失败，已停止清理。');
-                }
+                await this._assertCleanupTarget(keep, oldLocal);
+                pendingKeepers.push({ keep, oldLocal, entry });
                 manifest.entries[key] = { ...entry, deleteNotice: manifest.entries[key]?.deleteNotice, cleanupRejected: [...(entry.cleanupRejected || []), ...discarded] };
-                baselines[key] = { key, type, baseHash: entry.sha256, localHash, quickSig: local?.quickSig || '',
-                    blobPath: entry.blobPath, msgCount: keep.messages, mtime: local?.mtime || Date.now(), lastSyncAt: now };
                 for (const v of other) {
                     if (v.remote) removeBlobs.add(v.remote.blobPath);
                     if (v.key === key) continue;
@@ -567,33 +584,103 @@ export class SyncEngine {
             }
             const usage = traffic();
             if (usage) this.options.trafficState = usage;
-            await this._saveManifest(manifest);
-            const committed = await this._fetchManifest(true);
-            if (JSON.stringify(committed.entries) !== JSON.stringify(manifest.entries)) {
-                throw new Error('云端清单写入校验失败，未删除文件，请重新扫描。');
+            try {
+                await this._saveManifest(manifest);
+                const committed = await this._fetchManifest(true);
+                if (JSON.stringify(committed.entries) !== JSON.stringify(manifest.entries)) {
+                    throw new Error('云端清单写入校验失败');
+                }
+            } catch (err) {
+                // The server may have committed despite a lost PUT/GET response.
+                throw new Error(`云端清单提交状态未确认，未改动本地聊天或删除文件，请重新扫描：${err.message}`, { cause: err });
             }
             const errors = [];
-            const live = new Set(Object.values(manifest.entries).filter(e => !e.deleted).map(e => e.blobPath));
-            for (const blob of removeBlobs) {
-                if (live.has(blob)) continue;
-                try { await this.webdav.deleteFile(blob); }
-                catch (err) { errors.push({ message: `云端文件清理失败：${blob} · ${err.message}` }); }
+            const recovery = [];
+            try {
+                // Validate every keeper again after the network commit, before touching any local chat.
+                for (const { keep, oldLocal } of pendingKeepers) {
+                    await this._assertCleanupTarget(keep, oldLocal);
+                }
+                for (const { keep, oldLocal, entry } of pendingKeepers) {
+                    const { key, meta, text, hash } = keep;
+                    let local = keep.local;
+                    if (!local) {
+                        if (oldLocal) {
+                            // A save can succeed locally and then fail/lose its response. Persist and
+                            // verify a separate, readable chat before any same-name overwrite.
+                            // Keep the copy on interruption, even across a restart.
+                            const occupied = new Set([
+                                ...Object.keys(manifest.entries),
+                                ...(await this._listCleanupChats()).map(item => item.key),
+                            ].map(k => k.normalize().toLowerCase()));
+                            let backup;
+                            do {
+                                const suffix = (await sha256Hex(key + ':' + Date.now() + ':' + Math.random())).slice(0, 16);
+                                const backupMeta = { ...oldLocal.meta, chatName: 'cleanup-recovery-' + suffix };
+                                backup = { key: makeLogicalKey(type, backupMeta), type, meta: backupMeta };
+                            } while (occupied.has(backup.key.normalize().toLowerCase()));
+                            const record = { item: backup, hash: null, original: safeLabel(meta) };
+                            recovery.push(record);
+                            const written = await this.localAdapter.writeItem(backup, oldLocal.text);
+                            record.item = written || backup;
+                            record.hash = await this._verifyCleanupLocal(record.item, oldLocal.hash, oldLocal.text);
+                        }
+                        // Check the target immediately before replacement, including changes while
+                        // writing the recovery copy or a new file under a formerly absent name.
+                        await this._assertCleanupTarget(keep, oldLocal);
+                        local = await this.localAdapter.writeItem({ key, type, meta }, text);
+                        updatedLocalKeys.push(key);
+                    } else {
+                        await this._assertCleanupTarget(keep, oldLocal);
+                    }
+                    const localHash = await this._verifyCleanupLocal(local || { key, type, meta }, hash, text);
+                    baselines[key] = { key, type, baseHash: entry.sha256, localHash, quickSig: local?.quickSig || '',
+                        blobPath: entry.blobPath, msgCount: keep.messages, mtime: local?.mtime || Date.now(), lastSyncAt: now };
+                }
+                // Do not delete any originals or retired blobs until all local keepers verify.
+                const live = new Set(Object.values(manifest.entries).filter(e => !e.deleted).map(e => e.blobPath));
+                for (const blob of removeBlobs) {
+                    if (live.has(blob)) continue;
+                    try { await this.webdav.deleteFile(blob); }
+                    catch (err) { errors.push({ message: `云端文件清理失败：${blob} · ${err.message}` }); }
+                }
+                for (const v of removeLocal) {
+                    try {
+                        if (await sha256Hex(await this.localAdapter.readItem(v.local)) !== v.hash) throw new Error('内容已变化，已保留');
+                        await this.localAdapter.deleteItem(v.local);
+                        updatedLocalKeys.push(v.key);
+                    } catch (err) { errors.push({ message: `${v.meta.chatName} · ${err.message}` }); }
+                }
+                await this.stateStore.setMany(baselines);
+                await this.stateStore.removeMany?.([...removedKeys]);
+            } catch (err) {
+                const copies = recovery.map(({ item, original, hash }) =>
+                    `${original} → ${safeLabel(item.meta)}${hash ? '' : '（待核验）'}`);
+                throw new Error(`云端清单已提交，本地清理中止：${err.message}`
+                    + (copies.length ? `。请检查本地恢复副本：${copies.join('；')}` : '。请重新扫描。'), { cause: err });
             }
-            for (const v of removeLocal) {
+
+            // Only discard recovery copies after the whole operation succeeds.
+            for (const { item, hash, original } of recovery) {
                 try {
-                    if (await sha256Hex(await this.localAdapter.readItem(v.local)) !== v.hash) throw new Error('内容已变化，已保留');
-                    await this.localAdapter.deleteItem(v.local);
-                    updatedLocalKeys.push(v.key);
-                } catch (err) { errors.push({ message: `${v.meta.chatName} · ${err.message}` }); }
+                    if (errors.length || await sha256Hex(await this.localAdapter.readItem(item)) !== hash) {
+                        throw new Error('清理未完全成功或副本已变化');
+                    }
+                    await this.localAdapter.deleteItem(item);
+                } catch (err) {
+                    errors.push({ message: `请检查恢复副本 ${safeLabel(item.meta)}（${original}）：${err.message}` });
+                }
             }
-            await this.stateStore.setMany(baselines);
-            await this.stateStore.removeMany?.([...removedKeys]);
             const replaced = plans.reduce((sum, p) => sum + p.group.length - 1, 0);
             const summary = errors.length
                 ? `已保留 ${plans.length} 份，清理有 ${errors.length} 项异常，请检查详情。`
                 : `清理完成：保留 ${plans.length} 份，删除或覆盖 ${replaced} 个重复版本。`;
             const report = { finishedAt: new Date().toISOString(), updatedLocalKeys, errors, traffic: usage, summary };
-            await this.stateStore.appendLog?.(report);
+            try { await this.stateStore.appendLog?.(report); }
+            catch (err) {
+                errors.push({ message: `清理记录保存失败：${err.message}` });
+                report.summary = `聊天清理已执行，但有 ${errors.length} 项异常，请检查详情。`;
+            }
             return report;
         } finally {
             if (apply) await this._releaseLock();
