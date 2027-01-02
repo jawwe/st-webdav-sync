@@ -9,7 +9,7 @@ import { FileStateStore, FsLocalAdapter, writeFileAtomic } from '../server-plugi
 import { computeNextRun, parseTimeOfDay } from '../server-plugin/scheduler.mjs';
 import { SyncEngine } from '../core/sync-engine.js';
 import { WebDavClient } from '../core/webdav.js';
-import { ENTITY_TYPES, canonicalizeJson, makeLogicalKey, serializeJsonl } from '../core/protocol.js';
+import { ENTITY_TYPES, MANIFEST_FILE, canonicalizeJson, makeLogicalKey, serializeJsonl } from '../core/protocol.js';
 import { resolveTransport, syncBackend, postBackend } from '../ui/transport.js';
 
 test('automatic transport prefers the backend and leaves explicit choices intact', async () => {
@@ -91,9 +91,15 @@ test('panel requests reach the installed backend and preserve scope and saved se
         await writeFileAtomic(path.join(userDir, 'chats', 'Alice', name + '.jsonl'), '{"mes":"hi"}\n');
     }
     const dav = memoryFetch();
+    let failManifest = false;
     globalThis.SillyTavern = { getContext: () => ({}) };
     globalThis.fetch = async (url, init) => {
-        if (url.startsWith('https://dav.mock.local/st-sync/')) return dav(url, init);
+        if (url.startsWith('https://dav.mock.local/st-sync/')) {
+            if (failManifest && init.method === 'PUT' && new URL(url).pathname.endsWith('/' + MANIFEST_FILE)) {
+                return new Response('injected manifest failure', { status: 500 });
+            }
+            return dav(url, init);
+        }
         assert.ok(url.startsWith('/api/plugins/st-webdav-sync/'), url);
         const req = { user: { directories: { root: userDir } }, body: JSON.parse(init.body) };
         let response;
@@ -142,6 +148,30 @@ test('panel requests reach the installed backend and preserve scope and saved se
     const restored = await postBackend('ignored', { operation: 'restore', settings, choices: ignored.report.rows });
     assert.equal(restored.report.restored, 1);
     assert.equal((await syncBackend(server, settings, { pullOnly: true })).downloadedCount, 1);
+
+    // Same filename, shorter cloud version: exercise the real installed cleanup route
+    // and filesystem adapter without touching an actual SillyTavern installation.
+    const file = path.join(userDir, 'chats', 'Alice', 'same-name.jsonl');
+    const short = serializeJsonl([{ mes: 'hello' }, { mes: 'go' }]);
+    const long = short + serializeJsonl([{ mes: 'local continuation' }]);
+    await writeFileAtomic(file, short);
+    await syncBackend(server, settings, {});
+    await writeFileAtomic(file, long);
+    const sameScan = await postBackend('cleanup', { operation: 'scan', settings });
+    const sameGroup = sameScan.report.groups.find(g => g.versions.some(v => v.name === 'same-name'));
+    const cloud = sameGroup.versions.find(v => v.remote && !v.local);
+    const choices = [{ id: sameGroup.id, keepKey: cloud.key, keepHash: cloud.hash, keys: sameGroup.versions.map(v => v.key) }];
+    failManifest = true;
+    const failed = await postBackend('cleanup', { operation: 'apply', settings, choices });
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /未改动本地聊天/);
+    assert.equal(await fs.readFile(file, 'utf8'), long);
+    assert.deepEqual((await fs.readdir(path.dirname(file))).sort(), ['first.jsonl', 'same-name.jsonl']);
+    failManifest = false;
+    const retried = await postBackend('cleanup', { operation: 'apply', settings, choices });
+    assert.deepEqual(retried.report.errors, []);
+    assert.equal(await fs.readFile(file, 'utf8'), short);
+    assert.deepEqual((await fs.readdir(path.dirname(file))).sort(), ['first.jsonl', 'same-name.jsonl']);
 });
 
 test('FsLocalAdapter + FileStateStore sync solo chats, groups, group chats, and worlds', async () => {
@@ -253,4 +283,46 @@ test('scheduler computes next daily HH:mm properly', () => {
     assert.equal(nextTomorrow.getDate(), 31);
     assert.equal(nextTomorrow.getHours(), 5);
     assert.equal(nextTomorrow.getMinutes(), 0);
+});
+
+test('FsLocalAdapter recovery chat survives a failed overwrite response and a new engine', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stsync-cleanup-recovery-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const makeDav = createMemoryDav();
+    const userA = path.join(root, 'A');
+    const userB = path.join(root, 'B');
+    const adapterA = new FsLocalAdapter(userA);
+    const adapterB = new FsLocalAdapter(userB);
+    const stateA = path.join(root, 'stateA.json');
+    const stateB = path.join(root, 'stateB.json');
+    const chatDir = path.join(userB, 'chats', 'Alice');
+    const filename = 'same-name.jsonl';
+    const short = serializeJsonl([{ mes: 'hi' }, { mes: 'go' }]);
+    const long = short + serializeJsonl([{ mes: 'local continuation' }]);
+    await writeFileAtomic(path.join(userA, 'chats', 'Alice', filename), short);
+    await writeFileAtomic(path.join(chatDir, filename), long);
+    const engineA = new SyncEngine({ webdav: makeDav(), localAdapter: adapterA,
+        stateStore: new FileStateStore(stateA), options: { deviceId: 'A' } });
+    const engineB = new SyncEngine({ webdav: makeDav(), localAdapter: adapterB,
+        stateStore: new FileStateStore(stateB), options: { deviceId: 'B' } });
+    await engineA.sync();
+    const { groups: [group] } = await engineB.cleanupChats();
+    const keep = group.versions.find(v => v.remote && !v.local);
+    const write = adapterB.writeItem.bind(adapterB);
+    adapterB.writeItem = async (entry, content) => {
+        const result = await write(entry, content);
+        if (entry.key === keep.key) throw new Error('injected failure after filesystem replacement');
+        return result;
+    };
+    await assert.rejects(engineB.cleanupChats([{ id: group.id, keepKey: keep.key, keepHash: keep.hash,
+        keys: group.versions.map(v => v.key) }]), /恢复副本/);
+    const names = await fs.readdir(chatDir);
+    const recovery = names.find(name => name.startsWith('cleanup-recovery-'));
+    assert.ok(recovery);
+    assert.equal(await fs.readFile(path.join(chatDir, filename), 'utf8'), short);
+    assert.equal(await fs.readFile(path.join(chatDir, recovery), 'utf8'), long);
+    const fresh = new SyncEngine({ webdav: makeDav(), localAdapter: new FsLocalAdapter(userB),
+        stateStore: new FileStateStore(stateB), options: { deviceId: 'B' } });
+    assert.ok((await fresh.cleanupChats()).groups.some(g =>
+        g.versions.some(v => v.name + '.jsonl' === recovery)));
 });
